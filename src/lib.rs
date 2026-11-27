@@ -286,7 +286,8 @@ fn delete_empty_columns_pairs(records: Vec<(String, String)>) -> PyResult<Vec<(S
 /// Each window in each non-N segment is scored against the dinucleotide and
 /// trinucleotide entropy thresholds.  Failing windows are tallied across all
 /// segments; the sequence is flagged only when both the failing fraction and
-/// the absolute failing bp coverage exceed their thresholds.  This avoids
+/// the failing bp coverage (bases inside at least one failing window, each
+/// counted once) exceed their thresholds.  This avoids
 /// false positives where a single localized compositionally-biased region
 /// (e.g. a polyK / polyE protein tail encoded with AAG / GAA codons) triggers
 /// removal of an otherwise normal coding sequence.
@@ -366,9 +367,13 @@ pub fn is_low_complexity_nt(
     // Cross-segment aggregation.  We track failing windows (count and bp
     // coverage) and total windows so the fraction threshold is applied once
     // at the end rather than short-circuiting on the first failure.
+    // Windows overlap, so coverage is the union of failing windows: windows
+    // come in increasing start order, and `covered_end` (exclusive, absolute)
+    // marks how far failing bases are already counted.
     let mut total_windows: usize = 0;
     let mut failing_windows: usize = 0;
     let mut failing_bp: usize = 0;
+    let mut covered_end: usize = 0;
 
     for (seg_start, seg_end) in segments {
         let seg_len = seg_end - seg_start + 1;
@@ -377,11 +382,10 @@ pub fn is_low_complexity_nt(
         }
 
         // Helper that evaluates one window over the segment.
-        // Returns (failed, window_bp).
-        let check_window = |wstart: usize, wend: usize| -> (bool, usize) {
+        // Returns whether the window fails.
+        let check_window = |wstart: usize, wend: usize| -> bool {
             let abs_start = seg_start + wstart;
             let abs_end = seg_start + wend; // inclusive
-            let win_bp = wend - wstart + 1;
 
             // Dinucleotides: positions abs_start..abs_end (i to i+1)
             let mut di = [0u32; 16];
@@ -400,7 +404,7 @@ pub fn is_low_complexity_nt(
                 entropy_from_counts(&di, di_total)
             };
             if dinuc_h < dinuc_entropy_threshold {
-                return (true, win_bp);
+                return true;
             }
 
             // Trinucleotides: positions abs_start..abs_end-1 (i to i+2)
@@ -423,22 +427,30 @@ pub fn is_low_complexity_nt(
                     entropy_from_counts(&tri, tri_total)
                 };
                 if trinuc_h < trinuc_entropy_threshold {
-                    return (true, win_bp);
+                    return true;
                 }
             }
 
-            (false, win_bp)
+            false
+        };
+
+        // Tally one window; a failing window adds only its bases not yet counted.
+        let mut tally = |wstart: usize, wend: usize| {
+            total_windows += 1;
+            if check_window(wstart, wend) {
+                failing_windows += 1;
+                let (abs_start, abs_end) = (seg_start + wstart, seg_start + wend + 1);
+                if abs_end > covered_end {
+                    failing_bp += abs_end - abs_start.max(covered_end);
+                    covered_end = abs_end;
+                }
+            }
         };
 
         // Sliding windows over the segment.  Accumulate into the cross-segment
         // tallies rather than returning early on the first failure.
         if window_size >= seg_len {
-            let (failed, win_bp) = check_window(0, seg_len - 1);
-            total_windows += 1;
-            if failed {
-                failing_windows += 1;
-                failing_bp += win_bp;
-            }
+            tally(0, seg_len - 1);
             continue;
         }
 
@@ -453,23 +465,13 @@ pub fn is_low_complexity_nt(
         }
         let mut w = 0usize;
         while w + window_size <= seg_len {
-            let (failed, win_bp) = check_window(w, w + window_size - 1);
-            total_windows += 1;
-            if failed {
-                failing_windows += 1;
-                failing_bp += win_bp;
-            }
+            tally(w, w + window_size - 1);
             w += step;
         }
         // Tail window aligned to the end if it isn't already covered.
         let last_start = seg_len - window_size;
         if last_start > w.saturating_sub(step) {
-            let (failed, win_bp) = check_window(last_start, seg_len - 1);
-            total_windows += 1;
-            if failed {
-                failing_windows += 1;
-                failing_bp += win_bp;
-            }
+            tally(last_start, seg_len - 1);
         }
     }
 

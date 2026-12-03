@@ -5,10 +5,10 @@
 
 use super::chain::{add_exon, module_block, Window, sibling_mask, sort_exons, SRC_ALT, SRC_CUT, SRC_INPUT, SRC_LEAD, SRC_ORF, SRC_SIBFILL, SRC_TAIL, chain_junctions, chain_windows, load_genome, read_chains, write_chains, Chain, ChainExon, ChainOpts, GAP, KIND_NAME, SRC_NAME, SRC_SPLICE};
 use super::hmm::{read_hmms, Hmm};
-use super::junction::{junction, Junction, JxStatus};
+use super::junction::{junction, junction_multi, Junction, JxStatus};
 use super::sites::{acceptor_default, base, code, learn_acceptor, revcomp, site_scores, splice_scores, translate, AccTable, Code, SS3_LAST};
-use super::module::{alternatives, copies, seq_copy};
-use super::orf::{exon_is_repeat, orf_window, Aligner, OrfCache, OrfOpts};
+use super::module::{alternatives, copies, seq_copy, TAIL_DEBUG};
+use super::orf::{exon_is_repeat, orf_window, translate_frame, Aligner, OrfCache, OrfOpts};
 use super::lead::add_lead_exons;
 use super::pseudo::Pseudo;
 use super::refine::{junction_sites, start_upstream, JxSites, Refine};
@@ -108,16 +108,61 @@ pub struct Opts {
     /// a banded junction whose path moves either exon's end more than this many nt from its input coordinate, or
     /// gives no sites, is aligned whole again (an exon inside the walled intron may have taken it); -1 never
     pub refine_band_tol: i64,
+    /// a row that gains an exon from a lead or trail window also has the gap next to that exon searched
+    /// next round (the new gap between its old end and the new exon; its other gaps are not searched again); off: only that end
+    pub end_gap: bool,
+    /// rebase_tails also searches each N-terminal row's own ending with exonfill's window search (ORF pieces
+    /// past the module, then the gap fill behind them), between the module and the next exon of the model; a clean ending that reaches
+    /// the model's end on a stop codon is the row's own tail (the copy search stays as the fallback)
+    pub tail_search: bool,
+    /// a tail_search find must cover at least this fraction of the model nodes of
+    /// the tail it replaces (0: no check); tail_own_only = a find is used by its own row only, not handed to the rows upstream
+    pub tail_cover: f64,
+    pub tail_own_only: bool,
+    /// a banded junction whose path runs through an exon in the band (an exon the chain does not hold) is also
+    /// aligned whole again (use with a refine_band_tol above 3, so that end moves within the tolerance no longer trigger it)
+    pub refine_band_inner: bool,
+    /// refine's whole-intron junctions (model nodes missing between the exons) in introns of at least this
+    /// many nt: the intron's stop-to-stop reading frames are scored against the missing nodes first, and each stretch with no
+    /// piece scoring refine_seed_bits (refine_band nt kept at each end, refine_seed_pad nt around each piece) is aligned as intron only;
+    /// no sites that way: aligned whole. 0: off
+    pub refine_seed: i64,
+    pub refine_seed_bits: f64,
+    pub refine_seed_pad: i64,
+    /// the same for the gap fill's junctions in gaps of at least this many nt (refine_seed_pad nt kept at each end). 0: off
+    pub fill_seed: i64,
+    pub fill_seed_bits: f64,
+    /// frame rescue after the window search: a junction whose refined path runs through exons the row lacks, in a
+    /// row that reads with stops, gets the exon set (refine's path exons; exons other rows of the model have in that intron; in introns
+    /// <= RESCUE_SEARCH_NT every single AG..GT exon) that makes the row read with no stop and whose protein across the junction beats its
+    /// added part reversed by rescue_hmm_margin (Forward bits of the model's own profile over the junction's nodes); every exon >=
+    /// rescue_min_nt. Only rows whose model has no other intact row in the genome are rescued this way; rows with an intact sibling
+    /// get only the second chance (rescue_fill). A broken row left unrescued is left as it is (merge notes its frame break).
+    pub frame_rescue: bool,
+    pub rescue_min_nt: i64,
+    /// rescue_hmm = rows whose model has no other intact row in the genome (single-copy genes) are judged with the model's own profile;
+    /// rescue_path_min_nt = refine's own path exons may be this short (the AG..GT scan keeps rescue_min_nt)
+    pub rescue_hmm: bool,
+    pub rescue_hmm_margin: f64,
+    pub rescue_path_min_nt: i64,
+    /// second chance: in a row that reads with stops, the gap fill's own exons for that row that were not kept (path
+    /// below the fill bar, or removed by the reversal gate) are tried first, each alone and all of an intron's together, scored against
+    /// the profile (rescue_hmm_margin); rows clean at the first rescue pass are judged again after the gates
+    pub rescue_fill: bool,
+    /// A second-chance exon is offered only when the intron it goes into is at most the ceiling for its length (pooled RefSeq
+    /// arthropod calibration, lambda 7): < 70 nt 250; 70-89 600; 90-99 1,000; 100-119 1,500; 120-149 5,000; 150-199 15,000; >= 200 20,000
     pub threads: usize,
 }
 
+/// Defaults: frame rescue (profile, second chance), own-tail search, end gap, refine band tolerance 60 with the inner band, and
+/// seeded refine (5 kb) and fill (20 kb) are on; each can be turned off by its option.
 impl Default for Opts {
     fn default() -> Self {
         Opts {
             orf: OrfOpts { margin: 5, min_aa: 10, thr: 1.0, near: 100, revthr: 3.0, minm: 12, all: false, decoy: false, overlap: 0, anchored: false, rank: false, runs: true },
             chain: ChainOpts { min_gap: 10, max_gap: 1000, max_end: 250, flank: 15000, share: true, siblings: true },
             prm: Params::default(),
-            fill_margin: -6.3, min_seg: 30, short_frame_seg: 24, keep: 30, min_strict: 2, splice: true, min_rev: 0.0, orf_fs_bits: 7.0, ends: true, score_full: false, stop_sites: true, stop_margin: f64::INFINITY, join: true, flank_rounds: 3, module: true, alt_size: 0.75, alt_nodes_large: 0.75, alt_refined: true, alt_score_ratio: 0.15, alt_min_exon_bits: 10.0, sibfill: true, refine_stop: -4.0, refine_fs: f64::NAN, split_fs: true, lead: true, cache: true, refine_band: 1000, refine_band_tol: 3,
+            fill_margin: -6.3, min_seg: 30, short_frame_seg: 24, keep: 30, min_strict: 2, splice: true, min_rev: 0.0, orf_fs_bits: 7.0, ends: true, score_full: false, stop_sites: true, stop_margin: f64::INFINITY, join: true, flank_rounds: 3, module: true, alt_size: 0.75, alt_nodes_large: 0.75, alt_refined: true, alt_score_ratio: 0.15, alt_min_exon_bits: 10.0, sibfill: true, refine_stop: -4.0, refine_fs: f64::NAN, split_fs: true, lead: true, cache: true, refine_band: 1000, refine_band_tol: 60, end_gap: true, tail_search: true, tail_cover: 0.8, tail_own_only: true, refine_band_inner: true, refine_seed: 5000, refine_seed_bits: 3.0, refine_seed_pad: 300, fill_seed: 20000, fill_seed_bits: 3.0, frame_rescue: true, rescue_min_nt: 30, rescue_hmm: true, rescue_hmm_margin: 4.0, rescue_path_min_nt: 12, rescue_fill: true,
             threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
         }
     }
@@ -183,6 +228,22 @@ impl Opts {
             "cache" => self.cache = v != 0.0,
             "refine_band" => self.refine_band = v as i64,
             "refine_band_tol" => self.refine_band_tol = v as i64,
+            "end_gap" => self.end_gap = v != 0.0,
+            "tail_search" => self.tail_search = v != 0.0,
+            "tail_cover" => self.tail_cover = v,
+            "tail_own_only" => self.tail_own_only = v != 0.0,
+            "refine_band_inner" => self.refine_band_inner = v != 0.0,
+            "refine_seed" => self.refine_seed = v as i64,
+            "refine_seed_bits" => self.refine_seed_bits = v,
+            "refine_seed_pad" => self.refine_seed_pad = v as i64,
+            "fill_seed" => self.fill_seed = v as i64,
+            "fill_seed_bits" => self.fill_seed_bits = v,
+            "frame_rescue" => self.frame_rescue = v != 0.0,
+            "rescue_min_nt" => self.rescue_min_nt = v as i64,
+            "rescue_hmm" => self.rescue_hmm = v != 0.0,
+            "rescue_hmm_margin" => self.rescue_hmm_margin = v,
+            "rescue_path_min_nt" => self.rescue_path_min_nt = v as i64,
+            "rescue_fill" => self.rescue_fill = v != 0.0,
             "table" => self.prm.code = code(v as u8).ok_or_else(|| format!("unknown NCBI table {v}"))?,
             _ => return Err(format!("unknown option '{k}'")),
         }
@@ -208,6 +269,8 @@ impl Out {
 /// One window's output, assembled in window order afterwards.
 #[derive(Default)]
 struct WinOut {
+    /// PROFILE 2026-12-01: seconds in the spliced fill and in the ORF search, and the window's kind and length
+    t_fill: f64, t_orf: f64, kind: u8, wlen: i64,
     windows: String,
     segments: String,
     fills: String,
@@ -466,10 +529,10 @@ struct TailRow {
 /// A tail found again between an N-terminal row and the next N-terminal is that row's
 /// own: it takes the copies and stops being an N-terminal row, and the N-terminal rows
 /// upstream of it, which cannot splice past them, take them too. Returns the log rows.
-fn rebase_tails(cs: &mut [Chain], models: &[Hmm], mid: &HashMap<String, usize>, genome: &HashMap<String, Vec<u8>>, o: &Opts) -> String {
+fn rebase_tails(cs: &mut [Chain], models: &[Hmm], mid: &HashMap<String, usize>, genome: &HashMap<String, Vec<u8>>, o: &Opts) -> (String, String) {
     let mut rows: Vec<TailRow> = Vec::new();
     let mut groups: HashMap<(String, String, u8, Vec<(i64, i64)>), Vec<usize>> = HashMap::new();
-    let found: Vec<Option<Vec<(ChainExon, f32)>>> = {
+    let mut found: Vec<Option<Vec<(ChainExon, f32)>>> = {
         let key = |c: &Chain, e: &ChainExon| (c.model.clone(), c.scaffold.clone(), c.strand, e.start, e.end);
         let mut base: HashSet<(String, String, u8, i64, i64)> = HashSet::new();
         let mut taken: HashMap<(&str, u8), Vec<(i64, i64, &str)>> = HashMap::new();
@@ -505,16 +568,31 @@ fn rebase_tails(cs: &mut [Chain], models: &[Hmm], mid: &HashMap<String, usize>, 
             let hid = mid[&c.model];
             let other = &taken[&(c.scaffold.as_str(), c.strand)];
             let mut cand: Vec<Vec<(ChainExon, f32)>> = Vec::new();
+            let dbg = std::env::var_os("EXONFILL_DEBUG_TAILS").is_some();
+            if dbg { eprintln!("[tails] row {} {} {} search {}..{} ({} nt); own exons {:?}; tail exons {:?}", c.gene, c.scaffold, c.strand as char, r.lo, r.hi, r.hi - r.lo + 1,
+                               c.ex[..r.own].iter().map(|e| (e.start, e.end, e.k1, e.k2)).collect::<Vec<_>>(), c.ex[r.own..].iter().map(|e| (e.start, e.end, e.k1, e.k2)).collect::<Vec<_>>()); }
             for x in &c.ex[r.own..] {
+                if dbg { eprintln!("[tails]   copies of tail exon {}-{} k{}-{}:", x.start, x.end, x.k1, x.k2); TAIL_DEBUG.with(|d| d.set(true)); }
                 let mut v = copies(al, hid, &models[hid], o.prm.code, c.strand, x, &genome[&c.scaffold], r.lo, r.hi, o.alt_size, o.alt_nodes_large);
+                TAIL_DEBUG.with(|d| d.set(false));
+                let n0 = v.len();
                 v.retain(|(e, _)| !other.iter().any(|y| e.start <= y.1 && y.0 <= e.end));
+                if dbg { eprintln!("[tails]   -> {} kept, {} after removing those overlapping other rows' exons", n0, v.len()); }
                 if v.is_empty() { break; }
                 cand.push(v);
             }
             let run = best_run(&cand, c.strand == b'+');
+            if dbg { eprintln!("[tails]   result: run of {} copies (needs {})", run.len(), TAIL_MIN.min(c.ex.len() - r.own)); }
             (!run.is_empty() && run.len() >= TAIL_MIN.min(c.ex.len() - r.own)).then_some(run)
         })
     };
+    let mut probe_log = String::new();
+    let mut from_probe = vec![false; rows.len()];
+    if o.tail_search && !rows.is_empty() {
+        let (pf, pl) = tail_probes(&rows, cs, models, mid, genome, o);
+        probe_log = pl;
+        for (i, f) in pf.into_iter().enumerate() { if f.is_some() { found[i] = f; from_probe[i] = true; } }
+    }
     // from the row nearest the tail outward: a row takes its own find, else the nearest one downstream
     let mut plan: Vec<(usize, usize)> = Vec::new(); // row, owner row
     for idx in groups.values() {
@@ -522,6 +600,8 @@ fn rebase_tails(cs: &mut [Chain], models: &[Hmm], mid: &HashMap<String, usize>, 
         idx.sort_by_key(|&i| std::cmp::Reverse(rows[i].pos));
         let mut cur: Option<usize> = None;
         for i in idx {
+            // tail_own_only: a probe's find stays with its own row; the rows upstream keep following rebase_tails' own finds
+            if o.tail_own_only && from_probe[i] { plan.push((i, i)); continue; }
             if found[i].is_some() { cur = Some(i); }
             if let Some(oi) = cur { plan.push((i, oi)); }
         }
@@ -542,7 +622,112 @@ fn rebase_tails(cs: &mut [Chain], models: &[Hmm], mid: &HashMap<String, usize>, 
         if i == oi { c.flank_only = false; }
         c.rebased = Some(owner);
     }
-    log
+    (log, probe_log)
+}
+
+/// tail_search: each N-terminal row's own exons as a probe row, searched with exonfill's windows (ORF pieces,
+/// gap fill, rounds; the gap behind a new end exon searched too) only within its stretch (TailRow lo..hi), then refined. A probe that
+/// gained exons, reaches within 15 nodes of the model's end, reads with no frameshift or stop at its junctions and ends on a stop codon
+/// is that row's own ending. Returns the finds (as rebase_tails' runs) and a log.
+fn tail_probes(rows: &[TailRow], cs: &[Chain], models: &[Hmm], mid: &HashMap<String, usize>, genome: &HashMap<String, Vec<u8>>, o: &Opts)
+               -> (Vec<Option<Vec<(ChainExon, f32)>>>, String) {
+    let mut probes: Vec<Chain> = rows.iter().enumerate().map(|(i, r)| {
+        let c = &cs[r.ci];
+        Chain { gene: format!("{}~tp{}", c.gene, i), model: c.model.clone(), scaffold: c.scaffold.clone(), strand: c.strand, klo: c.klo, khi: c.khi,
+                flank_only: false, passive: false, imx: false, alt_of: None, rebased: None, ex: c.ex[..r.own].to_vec() }
+    }).collect();
+    let bounds: Vec<(i64, i64)> = rows.iter().map(|r| (r.lo, r.hi)).collect();
+    probe_rounds(&mut probes, &bounds, models, mid, genome, o);
+    let mut pc: HashMap<String, JxOut> = HashMap::new();
+    let (rf, ps) = refine_all(models, mid, o, &probes, genome, true, true, &mut pc, None, None);
+    let mut log = String::from("# row probe scaffold strand lo hi added(start-end:k1-k2:src) reach model_end frameshifts stops stop_codon colinear own_end tail_cover\n");
+    let mut out = Vec::with_capacity(rows.len());
+    for (i, r) in rows.iter().enumerate() {
+        let (c, p) = (&cs[r.ci], &probes[i]);
+        let own: HashSet<(i64, i64)> = c.ex[..r.own].iter().map(|e| (e.start, e.end)).collect();
+        let added: Vec<ChainExon> = p.ex.iter().filter(|e| !own.contains(&(e.start, e.end))).copied().collect();
+        let reach = p.ex.iter().map(|e| e.k2).max().unwrap_or(0);
+        let n = p.ex.len();
+        let stop = n > 0 && rf.ex[i][n - 1].stop_g != 0;
+        let clean = ps[i].nfs == 0 && ps[i].nstop == 0;
+        // exons in model order must also follow one another along the gene (no exon placed behind a later one)
+        let plus = c.strand == b'+';
+        let colinear = p.ex.windows(2).all(|w| if plus { w[1].start > w[0].end } else { w[1].end < w[0].start });
+        // tail_cover: the find must cover most of the nodes of the tail it would replace
+        let nodes = |v: &mut Vec<(i64, i64)>| -> Vec<(i64, i64)> { v.sort(); let mut m: Vec<(i64, i64)> = Vec::new();
+            for &(a, b) in v.iter() { match m.last_mut() { Some(l) if a <= l.1 + 1 => l.1 = l.1.max(b), _ => m.push((a, b)) } } m };
+        let old = nodes(&mut c.ex[r.own..].iter().map(|e| (e.k1, e.k2)).collect());
+        let new = nodes(&mut added.iter().map(|e| (e.k1, e.k2)).collect());
+        let old_n: i64 = old.iter().map(|x| x.1 - x.0 + 1).sum();
+        let shared: i64 = old.iter().map(|x| new.iter().map(|y| (x.1.min(y.1) - x.0.max(y.0) + 1).max(0)).sum::<i64>()).sum();
+        let cover = if old_n > 0 { shared as f64 / old_n as f64 } else { 1.0 };
+        let ok = !added.is_empty() && reach >= c.khi - 15 && clean && stop && colinear && (o.tail_cover <= 0.0 || cover >= o.tail_cover);
+        let _ = writeln!(log, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}", c.gene, p.gene, c.scaffold, c.strand as char, r.lo, r.hi,
+                         added.iter().map(|e| format!("{}-{}:{}-{}:{}", e.start, e.end, e.k1, e.k2, SRC_NAME[e.src as usize])).collect::<Vec<_>>().join(";"),
+                         reach, c.khi, ps[i].nfs, ps[i].nstop, stop as u8, colinear as u8, ok as u8, cover);
+        out.push(ok.then(|| added.into_iter().map(|e| (e, 0.0f32)).collect()));
+    }
+    (out, log)
+}
+
+/// tail_search: the window rounds of run(), for probe rows only, each window clipped to its probe's stretch;
+/// no ORF or junction caches; a row that grows at an end also gets the gap next to the new exon searched.
+fn probe_rounds(cs: &mut [Chain], bounds: &[(i64, i64)], models: &[Hmm], mid: &HashMap<String, usize>, genome: &HashMap<String, Vec<u8>>, o: &Opts) {
+    let (mut only, mut newg): (Option<HashSet<(usize, u8)>>, Option<HashSet<(usize, i64, i64)>>) = (None, None);
+    for _round in 0..=o.flank_rounds {
+        let mut wins = chain_windows(cs, genome, &o.chain, only.as_ref(), newg.as_ref());
+        for w in wins.iter_mut() { let (lo, hi) = bounds[w.ci]; w.gs = w.gs.max(lo); w.ge = w.ge.min(hi); w.also.retain(|&c2| bounds[c2] == bounds[w.ci]); }
+        wins.retain(|w| w.ge - w.gs >= 30);
+        if wins.is_empty() { break; }
+        let csr: &[Chain] = cs;
+        let win_cost = |i: usize| (wins[i].k2 - wins[i].k1 + 1).max(1) * (wins[i].ge - wins[i].gs + 1);
+        let outs: Vec<WinOut> = par_map(wins.len(), o.threads, win_cost, |i, al| {
+            let mut wo = WinOut::default();
+            let w = &wins[i];
+            let c = &csr[w.ci];
+            let Some(&hid) = mid.get(&c.model) else { return wo };
+            let hmm = &models[hid];
+            let Some(sc) = genome.get(&c.scaffold) else { return wo };
+            let wl = w.ge - w.gs + 1;
+            let mut k1 = 1.max(w.k1);
+            let mut k2 = (hmm.m as i64).min(w.k2);
+            if k2 < k1 { k1 = 1.max((hmm.m as i64).min(k1)); k2 = k1; }
+            let id = format!("p{i}");
+            let lead = format!("{}\t{}\t{}", c.gene, c.scaffold, c.strand as char);
+            let e = &c.ex[w.ia];
+            let (alo, ahi) = if w.kind == GAP { (1, wl) } else if w.ge < e.start { (0, wl) } else { (1, 0) };
+            let seg: Vec<u8> = masked(&sc[(w.gs - 1) as usize..w.ge as usize], w.gs, w.mask);
+            let mut kept: Vec<ChainExon> = Vec::new();
+            let plus = c.strand == b'+';
+            let before = w.kind != GAP && (if plus { w.ge < e.start } else { w.gs > e.end });
+            let start = before && lead_start_reach(e.k1 - 1)
+                .is_some_and(|reach| start_upstream(o.prm.code, sc, plus, if plus { e.start } else { e.end }, reach).is_some());
+            let joined = o.splice && w.kind == GAP && {
+                let (a, b) = (c.ex[w.ia], c.ex[w.ib.unwrap()]);
+                fill_gap(al, hid, hmm, o, c, &a, &b, sc, w.mask, &format!("q{i}"), w.ci, &mut wo, None)
+            };
+            orf_window(al, hid, hmm, o.prm.code, &o.orf, &id, &lead, w.gs - 1, c.strand, k1, k2, alo, ahi, &seg, start, joined, &mut wo.segments, &mut kept, None);
+            for k in kept {
+                wo.pend.push((w.ci, k, w.kind));
+                for &c2 in &w.also { wo.pend.push((c2, k, w.kind)); }
+            }
+            wo
+        });
+        let pend: Vec<(usize, ChainExon, u8)> = outs.into_iter().flat_map(|wo| wo.pend).collect();
+        let mut grew: HashSet<(usize, u8)> = HashSet::new();
+        let mut new_gaps: HashSet<(usize, i64, i64)> = HashSet::new();
+        for pass in 0..2 {
+            for (ci, e, kind) in &pend {
+                if (e.src == SRC_SPLICE) == (pass == 0) && add_exon(&mut cs[*ci], e) {
+                    grew.insert((*ci, *kind));
+                    if *kind != GAP { new_gaps.insert((*ci, e.start, e.end)); }
+                }
+            }
+        }
+        if grew.is_empty() { break; }
+        only = Some(grew);
+        newg = Some(new_gaps);
+    }
 }
 
 /// missing nodes a gap needs before a sibling row's exon is looked for in it
@@ -781,9 +966,67 @@ fn fill_junction(al: &mut Aligner, hid: usize, hmm: &Hmm, o: &Opts, c: &Chain, a
     let lo = a.start.min(b.start);
     let hi = a.end.max(b.end);
     let seq = masked(&sc[(lo - 1) as usize..hi as usize], lo, mask);
-    junction(al, hid, hmm, &o.prm, o.keep, &seq, c.strand,
-             a.k1, a.k2, a.start - lo + 1, a.end - lo + 1, b.k1, b.k2, b.start - lo + 1, b.end - lo + 1,
-             mask.map(|(x, y)| (x - lo + 1, y - lo + 1)))
+    let mut cuts: Vec<(i64, i64)> = mask.map(|(x, y)| (x - lo + 1, y - lo + 1)).into_iter().collect();
+    // fill_seed: stretches of a long gap with nothing exon-like for the missing nodes align as intron only
+    let (gs, ge) = (a.end.min(b.end) + 1, a.start.max(b.start) - 1);
+    if o.fill_seed > 0 && ge - gs + 1 >= o.fill_seed {
+        let (first, second) = if a.k1 <= b.k1 { (a, b) } else { (b, a) };
+        let (mut k1, mut k2) = (first.k2 + 1 - 10, second.k1 - 1 + 10);
+        if k2 - k1 < 20 { k1 -= 10; k2 += 10; }
+        let m = hmm.m as i64;
+        cuts.extend(seed_cut(al, hid, hmm, o.prm.code, sc, c.strand == b'+', gs, ge, k1.clamp(1, m) as usize, k2.clamp(1, m) as usize,
+                             o.refine_seed_pad, o.refine_seed_pad, o.fill_seed_bits as f32)
+            .into_iter().map(|(x, y)| (x - lo + 1, y - lo + 1)));
+    }
+    let jx = junction_multi(al, hid, hmm, &o.prm, o.keep, &seq, c.strand,
+             a.k1, a.k2, a.start - lo + 1, a.end - lo + 1, b.k1, b.k2, b.start - lo + 1, b.end - lo + 1, &cuts);
+    // CALIBRATION 2026-12-01 (EXONFILL_SEEDCAL=min gap nt): each inner exon of the fill path with the best scan piece within 300 nt
+    if let Some(mg) = std::env::var("EXONFILL_SEEDCAL").ok().and_then(|v| v.parse::<i64>().ok()) {
+        if jx.status == JxStatus::Ok && ge - gs + 1 >= mg && jx.res.exons.len() > 2 {
+            let (first, second) = if a.k1 <= b.k1 { (a, b) } else { (b, a) };
+            let (mut k1, mut k2) = (first.k2 + 1 - 10, second.k1 - 1 + 10);
+            if k2 - k1 < 20 { k1 -= 10; k2 += 10; }
+            let m = hmm.m as i64;
+            let (k1, k2) = (k1.clamp(1, m) as usize, k2.clamp(1, m) as usize);
+            let pcs = seed_pieces(al, hid, hmm, o.prm.code, sc, c.strand == b'+', gs, ge, k1, k2);
+            let n = jx.res.exons.len();
+            for x in &jx.res.exons[1..n - 1] {
+                let (p, q) = (lo - 1 + jx.pos(x.lo), lo - 1 + jx.pos(x.hi));
+                let (e0, e1) = (p.min(q), p.max(q));
+                let best = |jn: bool| pcs.iter().filter(|t| t.3 == jn && t.0 - 300 <= e1 && t.1 + 300 >= e0).map(|t| t.2).fold(f32::NEG_INFINITY, f32::max);
+                let own = pcs.iter().filter(|t| !t.3 && t.0 <= e0 && t.1 >= e1).map(|t| t.2).fold(f32::NEG_INFINITY, f32::max);
+                eprintln!("[seedcal]\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{:.2}\t{:.2}\t{}", c.gene, c.scaffold, c.strand as char, e0, e1, gs, ge,
+                          k2 - k1 + 1, x.nmatch, x.kl - x.kf + 1, best(false), best(true), own, b.k1 - a.k2 - 1);
+            }
+        }
+    }
+    jx
+}
+
+/// CALIBRATION 2026-12-01: every scan piece of gap gs..ge (stop-to-stop, and neighbours joined across one stop), genomic extents,
+/// Forward bits against nodes k1..k2, joined flag
+#[allow(clippy::too_many_arguments)]
+fn seed_pieces(al: &mut Aligner, hid: usize, hmm: &Hmm, code: Code, sc: &[u8], plus: bool, gs: i64, ge: i64, k1: usize, k2: usize) -> Vec<(i64, i64, f32, bool)> {
+    let g = &sc[(gs - 1) as usize..ge as usize];
+    let nt: Vec<u8> = if plus { g.to_vec() } else { revcomp(g) };
+    al.set(hid, hmm, k1, k2);
+    let mut out = Vec::new();
+    for f in 0..3usize {
+        let mut aa = translate_frame(code, &nt, f);
+        let mut orfs: Vec<(usize, usize)> = Vec::new();
+        let mut start = 0usize;
+        for q in 0..=aa.len() { if q == aa.len() || aa[q] == b'*' { orfs.push((start, q)); start = q + 1; } }
+        for x in aa.iter_mut() { if *x == b'*' { *x = b'X'; } }
+        let mut put = |s0: usize, q: usize, jn: bool, al: &mut Aligner| {
+            if q - s0 < 8 { return; }
+            let (x0, x1) = ((f + 3 * s0) as i64, (f + 3 * q) as i64 - 1);
+            let gp = |x: i64| if plus { gs + x } else { ge - x };
+            out.push((gp(x0).min(gp(x1)), gp(x0).max(gp(x1)), al.fwd_bits(&aa[s0..q]), jn));
+        };
+        for &(s0, q) in &orfs { put(s0, q, false, al); }
+        for w in orfs.windows(2) { if w[1].1 - w[0].0 <= 200 { put(w[0].0, w[1].1, true, al); } }
+    }
+    out
 }
 
 /// What fixes a gap window's fill junction: the model, strand, both exons and the mask.
@@ -841,7 +1084,7 @@ fn lead_junction(c: &Chain, a: &ChainExon, b: &ChainExon, sc: &[u8]) -> JxOut {
     };
     let d = if plus { 1 } else { -1 };
     let sites = JxSites { ok: true, don_g, acc_g, don_site: [on(don_g + d), on(don_g + 2 * d)], acc_site: [on(acc_g - 2 * d), on(acc_g - d)],
-                          phase: ((a.end - a.start + 1) % 3) as i32, n_inner: 0, joined: false };
+                          phase: ((a.end - a.start + 1) % 3) as i32, n_inner: 0, inner: Vec::new(), joined: false };
     JxOut { sites, pseudo: Pseudo::default(), status: "lead", gap: (acc_g - don_g).abs() - 1, dis: Vec::new(), stopfree: f64::NAN }
 }
 
@@ -918,7 +1161,14 @@ fn refine_all(models: &[Hmm], mid: &HashMap<String, usize>, o: &Opts, cs: &[Chai
         let (a, b) = (&cs[*ci].ex[*ia], &cs[*ci].ex[*ib]);
         (b.k2 - a.k1 + 1).max(1) * (a.end.max(b.end) - a.start.min(b.start) + 1)
     };
+    // PROFILE 2026-12-01 (fork only, EXONFILL_PROFILE): per junction: seconds, aligner calls, how it was aligned
+    let prof_on = std::env::var_os("EXONFILL_PROFILE").is_some();
+    let prof: Vec<std::sync::Mutex<(f64, u32, &'static str)>> = (0..todo.len()).map(|_| std::sync::Mutex::new((0.0, 0, ""))).collect();
     let res: Vec<JxOut> = par_map(todo.len(), o.threads, jx_cost, |t, al| {
+        let t_start = std::time::Instant::now();
+        let calls = std::cell::Cell::new(0u32);
+        let how = std::cell::Cell::new("whole");
+        let out = (|| -> JxOut {
         let (ci, ia, ib, _) = &uniq[todo[t]];
         let c = &cs[*ci];
         let (a, b) = (&c.ex[*ia], &c.ex[*ib]);
@@ -933,9 +1183,9 @@ fn refine_all(models: &[Hmm], mid: &HashMap<String, usize>, o: &Opts, cs: &[Chai
         let sib = if o.chain.siblings { sibling_mask(cs, *ci, a, b, gs, ge, true) } else { None };
         let local = |x: Option<(i64, i64)>| x.map(|(x, y)| (x - lo + 1, y - lo + 1));
         // the whole junction for one intron-only block (the sibling mask, the band or both)
-        let solve = |al: &mut Aligner, cut: Option<(i64, i64)>| -> JxOut {
-            let run = |al: &mut Aligner, p: &Params| junction(al, hid, &models[hid], p, o.keep, seq, c.strand,
-                                                              a.k1, a.k2, a.start - lo + 1, a.end - lo + 1, b.k1, b.k2, b.start - lo + 1, b.end - lo + 1, cut);
+        let solve = |al: &mut Aligner, cut: &[(i64, i64)]| -> JxOut {
+            let run = |al: &mut Aligner, p: &Params| { calls.set(calls.get() + 1); junction_multi(al, hid, &models[hid], p, o.keep, seq, c.strand,
+                                                              a.k1, a.k2, a.start - lo + 1, a.end - lo + 1, b.k1, b.k2, b.start - lo + 1, b.end - lo + 1, cut) };
             let jx = run(al, &prm);
             // a permissive path with no stop is also the best stop-free one
             let has_stop = jx.status == JxStatus::Ok && jx.res.dis.iter().any(|d| d.kind == DIS_STOP);
@@ -968,16 +1218,73 @@ fn refine_all(models: &[Hmm], mid: &HashMap<String, usize>, o: &Opts, cs: &[Chai
             JxOut { sites, pseudo, status: jx.status.name(), gap: jx.gap, dis, stopfree }
         };
         // a long intron with no exon missing between a and b: only its ends hold the sites
-        let Some(bd) = refine_band_cut(a, b, gs, ge, o.refine_band) else { return solve(al, local(sib)) };
-        let r = solve(al, local(Some(sib.map_or(bd, |x| (x.0.min(bd.0), x.1.max(bd.1))))));
+        let Some(bd) = refine_band_cut(a, b, gs, ge, o.refine_band) else {
+            // refine_seed: wall off every stretch of the intron with nothing exon-like in it
+            if o.refine_seed > 0 && sib.is_none() && ge - gs + 1 >= o.refine_seed {
+                let (first, second) = if a.k1 <= b.k1 { (a, b) } else { (b, a) };
+                let m = models[hid].m as i64;
+                let (mut k1, mut k2) = (first.k2 + 1 - 10, second.k1 - 1 + 10);
+                if k2 - k1 < 20 { k1 -= 10; k2 += 10; }
+                let (k1, k2) = (k1.clamp(1, m), k2.clamp(1, m));
+                let cuts = seed_cut(al, hid, &models[hid], o.prm.code, sc, c.strand == b'+', gs, ge, k1 as usize, k2 as usize,
+                                    o.refine_band.max(1), o.refine_seed_pad, o.refine_seed_bits as f32);
+                if !cuts.is_empty() {
+                    let cuts: Vec<(i64, i64)> = cuts.into_iter().map(|(x, y)| (x - lo + 1, y - lo + 1)).collect();
+                    how.set("seeded");
+                    let r = solve(al, &cuts);
+                    if r.sites.ok { return r; }
+                    how.set("seeded, then whole");
+                }
+            }
+            return solve(al, local(sib).as_slice())
+        };
+        how.set("band");
+        let r = solve(al, local(Some(sib.map_or(bd, |x| (x.0.min(bd.0), x.1.max(bd.1))))).as_slice());
         if o.refine_band_tol >= 0 {
             let (don_in, acc_in) = if c.strand == b'+' { (a.end, b.start) } else { (a.start, b.end) };
-            if !r.sites.ok || (r.sites.don_g - don_in).abs() > o.refine_band_tol || (r.sites.acc_g - acc_in).abs() > o.refine_band_tol {
-                return solve(al, local(sib));
+            if !r.sites.ok || (r.sites.don_g - don_in).abs() > o.refine_band_tol || (r.sites.acc_g - acc_in).abs() > o.refine_band_tol
+                || (o.refine_band_inner && r.sites.n_inner > 0) {
+                how.set("band, then whole");
+                let w = solve(al, local(sib).as_slice());
+                // PROFILE 2026-12-01 (EXONFILL_BANDSTATS): what the whole realignment changed
+                if std::env::var_os("EXONFILL_BANDSTATS").is_some() {
+                    let same = r.sites.ok == w.sites.ok && r.sites.don_g == w.sites.don_g && r.sites.acc_g == w.sites.acc_g && r.sites.n_inner == w.sites.n_inner
+                        && r.sites.phase == w.sites.phase && r.dis.len() == w.dis.len();
+                    eprintln!("[bandstats]\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", c.gene, ia, ib, (ge - gs + 1).max(0), r.sites.ok as u8,
+                              if r.sites.ok { (r.sites.don_g - don_in).abs() } else { -1 }, if r.sites.ok { (r.sites.acc_g - acc_in).abs() } else { -1 },
+                              w.sites.ok as u8, w.sites.n_inner, if w.sites.ok { ((w.sites.don_g - don_in).abs()).max((w.sites.acc_g - acc_in).abs()) } else { -1 }, same as u8);
+                    if !same { eprintln!("[bandinner]\t{}\t{}\t{}\t{}\t{}\t{}", c.gene, c.scaffold, c.strand as char, w.sites.don_g, w.sites.acc_g,
+                                         w.sites.inner.iter().map(|x| format!("{}-{}", x.0, x.1)).collect::<Vec<_>>().join(";")); }
+                }
+                return w;
             }
         }
         r
+        })();
+        if prof_on { *prof[t].lock().unwrap() = (t_start.elapsed().as_secs_f64(), calls.get(), how.get()); }
+        out
     });
+    if prof_on && !todo.is_empty() {
+        let rows: Vec<(f64, u32, &str, usize)> = prof.iter().enumerate().map(|(t, m)| { let x = *m.lock().unwrap(); (x.0, x.1, x.2, t) }).collect();
+        let tot: f64 = rows.iter().map(|x| x.0).sum();
+        let gap_of = |t: usize| { let (ci, ia, ib, _) = &uniq[todo[t]]; let (a, b) = (&cs[*ci].ex[*ia], &cs[*ci].ex[*ib]); (a.start.max(b.start) - a.end.min(b.end) - 1).max(0) };
+        let nodes_of = |t: usize| { let (ci, ia, ib, _) = &uniq[todo[t]]; let (a, b) = (&cs[*ci].ex[*ia], &cs[*ci].ex[*ib]); b.k2 - a.k1 + 1 };
+        eprintln!("[exonfill-prof] refine: {} junctions aligned, {:.1} CPU-s; aligner calls {}", rows.len(), tot, rows.iter().map(|x| x.1 as u64).sum::<u64>());
+        for how in ["whole", "band", "band, then whole", "seeded", "seeded, then whole"] {
+            let v: Vec<&(f64, u32, &str, usize)> = rows.iter().filter(|x| x.2 == how).collect();
+            eprintln!("[exonfill-prof]   {:18} {:>6} junctions {:>8.1} CPU-s", how, v.len(), v.iter().map(|x| x.0).sum::<f64>());
+        }
+        for (lo, hi) in [(0i64, 100i64), (100, 1000), (1000, 5000), (5000, 20000), (20000, 100000), (100000, i64::MAX)] {
+            let v: Vec<&(f64, u32, &str, usize)> = rows.iter().filter(|x| { let g = gap_of(x.3); g >= lo && g < hi }).collect();
+            eprintln!("[exonfill-prof]   intron {:>6}-{:<10} {:>6} junctions {:>8.1} CPU-s (calls {})", lo, if hi == i64::MAX { "".to_string() } else { hi.to_string() }, v.len(), v.iter().map(|x| x.0).sum::<f64>(), v.iter().map(|x| x.1 as u64).sum::<u64>());
+        }
+        let mut top: Vec<&(f64, u32, &str, usize)> = rows.iter().collect();
+        top.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+        for x in top.iter().take(8) {
+            let (ci, ia, ib, _) = &uniq[todo[x.3]];
+            eprintln!("[exonfill-prof]   slowest: {} {}-{} intron {} nt, nodes {}, {:.2}s, {} calls, {}", cs[*ci].gene, ia, ib, gap_of(x.3), nodes_of(x.3), x.0, x.1, x.2);
+        }
+    }
     for (t, r) in todo.iter().zip(res) { cache.insert(uniq[*t].3.clone(), r); }
     let mut rf = Refine::new(cs);
     let mut ps = vec![Pseudo::default(); cs.len()];
@@ -1163,6 +1470,10 @@ pub fn run(models_path: &str, chains_path: &str, genome_src: GenomeSrc, prefix: 
     let mut t0 = std::time::Instant::now();
     let mut lap = |name: &str| { if tm { eprintln!("[exonfill-time] {name}: {:.2}s", t0.elapsed().as_secs_f64()); } t0 = std::time::Instant::now(); };
     let mut cache: HashMap<String, JxOut> = HashMap::new();
+    // frame_rescue: exons the rescue added (row, start, end): the gates leave them alone
+    let mut rescued: HashSet<(String, i64, i64)> = HashSet::new();
+    // rows the rescue already judged (the second pass takes only rows new since the first)
+    let mut rescue_seen: HashSet<String> = HashSet::new();
     if do_fill || do_refine {
         let (t, log) = learn_sites(&cs, &models, &mid, &genome, o, &mut cache);
         o.prm.acc = t;
@@ -1177,19 +1488,21 @@ pub fn run(models_path: &str, chains_path: &str, genome_src: GenomeSrc, prefix: 
     }
     lap("cut_read_through");
     if do_fill {
-        let s = rebase_tails(&mut cs, &models, &mid, &genome, o);
+        let (s, probe_log) = rebase_tails(&mut cs, &models, &mid, &genome, o);
         out.buf("rebase").push_str("# row owner scaffold strand lo hi tail found replaced copies(start-end:k1-k2:margin)\n");
         out.buf("rebase").push_str(&s);
+        if o.tail_search { out.buf("tailprobe").push_str(&probe_log); }
     }
     lap("rebase_tails");
     if do_fill {
         // a chain that gains exons is searched again: its gaps, or past the end that grew
         let (mut base, mut only): (usize, Option<HashSet<(usize, u8)>>) = (0, None);
+        let mut newg: Option<HashSet<(usize, i64, i64)>> = None;
         let orf_cache = o.cache.then(OrfCache::default);
         // gap junctions by what fixes them, each aligned once by the first window that needs it, kept across rounds
         let mut fills: HashMap<FillKey, std::sync::OnceLock<Junction>> = HashMap::new();
         for _round in 0..=o.flank_rounds {
-            let wins = chain_windows(&cs, &genome, &o.chain, only.as_ref());
+            let wins = chain_windows(&cs, &genome, &o.chain, only.as_ref(), newg.as_ref());
             if wins.is_empty() { break; }
             lap("round: chain_windows");
             let shared = if o.cache { overlapping_windows(&wins, &cs) } else { Vec::new() };
@@ -1234,6 +1547,7 @@ pub fn run(models_path: &str, chains_path: &str, genome_src: GenomeSrc, prefix: 
                 let start = before && lead_start_reach(e.k1 - 1)
                     .is_some_and(|reach| start_upstream(o.prm.code, sc, plus, if plus { e.start } else { e.end }, reach).is_some());
                 // the gap's two exons aligned to each other: the exons between them, and whether they join on their own
+                let tf0 = std::time::Instant::now();
                 let joined = do_splice && w.kind == GAP && {
                     let jid = format!("j{}", base + i);
                     let (a, b) = (c.ex[w.ia], c.ex[w.ib.unwrap()]);
@@ -1247,8 +1561,11 @@ pub fn run(models_path: &str, chains_path: &str, genome_src: GenomeSrc, prefix: 
                     } else { None };
                     fill_gap(al, hid, hmm, o, c, &a, &b, sc, w.mask, &jid, w.ci, &mut wo, pj)
                 };
+                wo.t_fill = tf0.elapsed().as_secs_f64();
+                let to0 = std::time::Instant::now();
                 let oc = if shared.get(i).copied().unwrap_or(false) { orf_cache.as_ref() } else { None };
                 orf_window(al, hid, hmm, o.prm.code, &o.orf, &id, &lead, w.gs - 1, c.strand, k1, k2, alo, ahi, &seg, start, joined, &mut wo.segments, &mut kept, oc);
+                wo.t_orf = to0.elapsed().as_secs_f64(); wo.kind = w.kind; wo.wlen = w.ge - w.gs + 1;
                 for k in kept {
                     wo.pend.push((w.ci, k, w.kind));
                     for &c2 in &w.also { wo.pend.push((c2, k, w.kind)); }
@@ -1257,6 +1574,17 @@ pub fn run(models_path: &str, chains_path: &str, genome_src: GenomeSrc, prefix: 
             });
             lap("round: window search");
             if let (true, Some(c)) = (tm, orf_cache.as_ref()) { eprintln!("[exonfill-time]   ORF cache hits {} misses {}", c.hits(), c.misses()); }
+            if std::env::var_os("EXONFILL_PROFILE").is_some() {
+                for (kind, name) in [(GAP, "gap"), (1u8, "lead"), (2u8, "trail")] {
+                    let v: Vec<&WinOut> = outs.iter().filter(|w| w.kind == kind && w.wlen > 0).collect();
+                    eprintln!("[exonfill-prof] window search {:5}: {:>5} windows, spliced fill {:>7.1} CPU-s, ORF search {:>7.1} CPU-s, window nt median {}",
+                              name, v.len(), v.iter().map(|w| w.t_fill).sum::<f64>(), v.iter().map(|w| w.t_orf).sum::<f64>(),
+                              { let mut l: Vec<i64> = v.iter().map(|w| w.wlen).collect(); l.sort(); l.get(l.len() / 2).copied().unwrap_or(0) });
+                }
+                let mut top: Vec<&WinOut> = outs.iter().collect();
+                top.sort_by(|a, b| (b.t_fill + b.t_orf).partial_cmp(&(a.t_fill + a.t_orf)).unwrap());
+                for w in top.iter().take(5) { eprintln!("[exonfill-prof]   slowest window: {} kind {} {} nt, fill {:.2}s, ORF {:.2}s", w.windows.split('\t').nth(2).unwrap_or(""), w.kind, w.wlen, w.t_fill, w.t_orf); }
+            }
             let mut pend: Vec<(usize, ChainExon, u8)> = Vec::new();
             for wo in outs {
                 out.buf("windows").push_str(&wo.windows);
@@ -1265,14 +1593,20 @@ pub fn run(models_path: &str, chains_path: &str, genome_src: GenomeSrc, prefix: 
                 pend.extend(wo.pend);
             }
             let mut grew: HashSet<(usize, u8)> = HashSet::new();
+            let mut new_gaps: HashSet<(usize, i64, i64)> = HashSet::new();
             for pass in 0..2 {
                 for (ci, e, kind) in &pend {
-                    if (e.src == SRC_SPLICE) == (pass == 0) && add_exon(&mut cs[*ci], e) { grew.insert((*ci, *kind)); }
+                    if (e.src == SRC_SPLICE) == (pass == 0) && add_exon(&mut cs[*ci], e) {
+                        grew.insert((*ci, *kind));
+                        // an exon found past a row end leaves a gap behind it: search the row's gaps too
+                        if o.end_gap && *kind != GAP { new_gaps.insert((*ci, e.start, e.end)); }
+                    }
                 }
             }
             base += wins.len();
             if grew.is_empty() { break; }
             only = Some(grew);
+            newg = Some(new_gaps);
         }
         lap("round tail");
         // before copy_to_flank_rows, so a start row takes its own copy rather than its sibling's exon
@@ -1285,6 +1619,12 @@ pub fn run(models_path: &str, chains_path: &str, genome_src: GenomeSrc, prefix: 
             out.buf("nearest").push_str(&s);
         }
         copy_to_flank_rows(&mut cs);
+        if do_refine && o.frame_rescue {
+            let fc = if o.rescue_fill { fill_cands(&mut out) } else { HashMap::new() };
+            let s = frame_rescue(&mut cs, &models, &mid, &genome, o, &mut cache, &mut rescued, &mut rescue_seen, &fc);
+            out.buf("rescue").push_str("# row scaffold strand junction(i-j) intron candidates clean chosen(start-end:nt) score reversed margin verdict\n");
+            out.buf("rescue").push_str(&s);
+        }
         lap("sibling_fill + nearest + copy_to_flank");
     }
     // pieces each row's runs hold; a run that loses one goes whole
@@ -1296,7 +1636,7 @@ pub fn run(models_path: &str, chains_path: &str, genome_src: GenomeSrc, prefix: 
         let gated = par_map(cs.len(), o.threads, |_| 0, |i, al| {
             let c = &cs[i];
             let n = c.ex.len();
-            let test = |j: usize| j > 0 && j + 1 < n && c.ex[j].src != SRC_INPUT && c.ex[j].src != SRC_CUT;
+            let test = |j: usize| j > 0 && j + 1 < n && c.ex[j].src != SRC_INPUT && c.ex[j].src != SRC_CUT && !rescued.contains(&(c.gene.clone(), c.ex[j].start, c.ex[j].end));
             if !(0..n).any(test) { return Vec::new(); }
             let (Some(&hid), Some(sc)) = (mid.get(&c.model), genome.get(&c.scaffold)) else { return Vec::new() };
             let spans: Vec<(i64, i64)> = (0..n).map(|j| rf0.span(c, i, j)).collect();
@@ -1345,7 +1685,7 @@ pub fn run(models_path: &str, chains_path: &str, genome_src: GenomeSrc, prefix: 
             };
             // the last piece that does not pay goes, with the pieces found from it
             let unpaid = (0..n).rev().find(|&j| !pays(j));
-            let orphan = |j: usize| unpaid.is_some_and(|u| j <= u) && c.ex[j].src != SRC_INPUT && c.ex[j].src != SRC_CUT;
+            let orphan = |j: usize| unpaid.is_some_and(|u| j <= u) && c.ex[j].src != SRC_INPUT && c.ex[j].src != SRC_CUT && !rescued.contains(&(c.gene.clone(), c.ex[j].start, c.ex[j].end));
             // one piece of a row's run that fails takes the run with it
             let run_gone = (0..n).any(|j| {
                 let e = &c.ex[j];
@@ -1420,6 +1760,12 @@ pub fn run(models_path: &str, chains_path: &str, genome_src: GenomeSrc, prefix: 
     if do_fill && o.module {
         let s = add_alternatives(&mut cs, &models, &mid, &genome, o);
         out.buf("alt_scores").push_str(&s);
+        if do_refine && o.frame_rescue {
+            // the alternative rows are new: rescue them too (rows already clean are skipped)
+            let fc = if o.rescue_fill { fill_cands(&mut out) } else { HashMap::new() };
+            let s = frame_rescue(&mut cs, &models, &mid, &genome, o, &mut cache, &mut rescued, &mut rescue_seen, &fc);
+            out.buf("rescue").push_str(&s.lines().filter(|l| !l.is_empty()).map(|l| format!("{l}\tafter alternatives\n")).collect::<String>());
+        }
     }
     lap("add_alternatives");
     if do_refine && o.lead {
@@ -1566,3 +1912,397 @@ pub fn exonfill_run(py: Python<'_>, models: &str, chains: &str, genome: &Bound<'
 #[cfg(test)]
 #[path = "../tests/genome_run.rs"]
 mod tests;
+
+/// One aligned junction for exonfill_junctions: status, evidence bits ((free - null) / 2), free bits, frameshifts, stops,
+/// non-canonical sites, and the path's exons (start, end in seq coords 1-based, acceptor, donor, phase, residues on nodes, k first, k last).
+type JxRow = (String, f64, f64, i32, i32, i32, Vec<(i64, i64, String, String, i32, i32, i64, i64)>);
+
+/// exonfill's spliced junction aligner on its own, with none of
+/// exonfill's windows, bars or gates. jobs: (model, seq, ak1, ak2, alo, ahi, bk1, bk2, blo, bhi), seq on the gene strand,
+/// anchors A (before) and B (after) as 1-based inclusive seq extents and model nodes. Default Params (default acceptor table).
+#[pyfunction]
+#[pyo3(signature = (models, jobs, threads=1))]
+pub fn exonfill_junctions(py: Python<'_>, models: &str, jobs: Vec<(String, String, i64, i64, i64, i64, i64, i64, i64, i64)>,
+                          threads: usize) -> PyResult<Vec<JxRow>> {
+    py.detach(|| -> Result<Vec<JxRow>, String> {
+        let hmms = read_hmms(models, threads.max(1))?;
+        let mut mid: HashMap<String, usize> = HashMap::new();
+        for (i, h) in hmms.iter().enumerate() { mid.entry(h.name.clone()).or_insert(i); }
+        let prm = Params::default();
+        let seqs: Vec<Vec<u8>> = jobs.iter().map(|j| j.1.bytes().map(|c| c.to_ascii_uppercase()).collect()).collect();
+        Ok(par_map(jobs.len(), threads.max(1), |i| (jobs[i].9 - jobs[i].4).max(1), |i, al| {
+            let (model, _, ak1, ak2, alo, ahi, bk1, bk2, blo, bhi) = &jobs[i];
+            let Some(&hid) = mid.get(model) else { return ("nomodel".to_string(), 0.0, 0.0, 0, 0, 0, Vec::new()) };
+            let jx = junction(al, hid, &hmms[hid], &prm, 30, &seqs[i], b'+', *ak1, *ak2, *alo, *ahi, *bk1, *bk2, *blo, *bhi, None);
+            if jx.status != JxStatus::Ok { return (jx.status.name().to_string(), 0.0, 0.0, 0, 0, 0, Vec::new()); }
+            let r = &jx.res;
+            let dna = jx.dna();
+            let ex = r.exons.iter().map(|x| {
+                let asite = if x.acc >= 1 { String::from_utf8_lossy(&[dna[x.acc as usize - 1], dna[x.acc as usize]]).to_string() } else { "--".into() };
+                let dsite = if x.don >= 0 && x.don + 1 < jx.d { String::from_utf8_lossy(&[dna[x.don as usize], dna[x.don as usize + 1]]).to_string() } else { "--".into() };
+                let (p, q) = (jx.pos(x.lo), jx.pos(x.hi));
+                (p.min(q), p.max(q), asite, dsite, x.phase, x.nmatch, x.kf, x.kl)
+            }).collect();
+            ("ok".to_string(), (r.free - r.null) / 2.0, r.free / 2.0, r.nfs, r.nstop, r.nnonc, ex)
+        }))
+    }).map_err(PyRuntimeError::new_err)
+}
+
+
+/// frame_rescue: the row read on these spans (model order): (internal stops in its best frame, protein, frame, nt).
+fn row_read(code: Code, c: &Chain, spans: &[(i64, i64)], genome: &HashMap<String, Vec<u8>>) -> Option<(usize, Vec<u8>, usize, Vec<u8>)> {
+    let sq = genome.get(&c.scaffold)?;
+    let plus = c.strand == b'+';
+    let mut nt: Vec<u8> = Vec::new();
+    for &(s, e) in spans {
+        if s < 1 || e as usize > sq.len() || e < s { return None; }
+        let p = &sq[(s - 1) as usize..e as usize];
+        if plus { nt.extend_from_slice(p); } else { nt.extend(revcomp(p)); }
+    }
+    let tr = |f: usize| -> Vec<u8> { (f..nt.len().saturating_sub(2)).step_by(3).map(|i| translate(code, &nt[i..i + 3])).collect() };
+    let mut best: Option<(usize, Vec<u8>, usize)> = None;
+    for f in 0..3 {
+        let p = tr(f);
+        let body = p.strip_suffix(b"*").unwrap_or(&p);
+        let n = body.iter().filter(|&&x| x == b'*').count();
+        if best.as_ref().is_none_or(|b| n < b.0) { best = Some((n, p, f)); }
+    }
+    best.map(|(n, p, f)| (n, p, f, nt))
+}
+
+/// Largest intron searched base by base for a single rescue exon.
+const RESCUE_SEARCH_NT: i64 = 3000;
+
+/// Nodes either side of the junction's node range the profile is scored over
+const RESCUE_NODE_PAD: i64 = 40;
+
+/// One rescue decision: the log row, and when the set is taken the row, its new exons and the checked junctions for refine.
+type RescueOut = (String, Option<(usize, Vec<ChainExon>, Vec<(String, JxOut)>)>);
+
+/// rescue_fill: per row, the gap fill's inner exons (exons.tsv role gap, kept or not; a kept one already in the row
+/// lies outside the row's introns and is never offered) and the exons the gates removed (dropped.tsv): (start, end, k1, k2).
+fn fill_cands(out: &mut Out) -> HashMap<String, Vec<(i64, i64, i64, i64)>> {
+    let mut m: HashMap<String, Vec<(i64, i64, i64, i64)>> = HashMap::new();
+    for l in out.buf("exons").lines() {
+        let f: Vec<&str> = l.split('\t').collect();
+        if f.len() < 17 || f[5] != "gap" { continue; }
+        if let (Ok(a), Ok(b), Ok(k1), Ok(k2)) = (f[6].parse(), f[7].parse(), f[14].parse(), f[15].parse()) { m.entry(f[0].to_string()).or_default().push((a, b, k1, k2)); }
+    }
+    for l in out.buf("dropped").lines() {
+        let f: Vec<&str> = l.split('\t').collect();
+        if f.len() < 9 { continue; }
+        if let (Ok(a), Ok(b), Ok(k1), Ok(k2)) = (f[3].parse(), f[4].parse(), f[5].parse(), f[6].parse()) { m.entry(f[0].to_string()).or_default().push((a, b, k1, k2)); }
+    }
+    m
+}
+
+/// frame_rescue: see Opts::frame_rescue. Adds the chosen exons (source "splice") and records them in `rescued`.
+/// Rows in `seen` were judged by an earlier pass and are skipped; every row looked at here is added to it. Junctions are judged in
+/// parallel.
+/// Returns the log rows.
+fn frame_rescue(cs: &mut [Chain], models: &[Hmm], mid: &HashMap<String, usize>, genome: &HashMap<String, Vec<u8>>, o: &Opts,
+                cache: &mut HashMap<String, JxOut>, rescued: &mut HashSet<(String, i64, i64)>, seen: &mut HashSet<String>,
+                fc: &HashMap<String, Vec<(i64, i64, i64, i64)>>) -> String {
+    let tm = std::env::var_os("EXONFILL_TIMES").is_some();
+    let t_all = std::time::Instant::now();
+    let (rf, _) = refine_all(models, mid, o, cs, genome, true, false, cache, None, None);
+    let t_refine = t_all.elapsed().as_secs_f64();
+    let code = o.prm.code;
+    let spans_of = |i: usize, c: &Chain| -> Vec<(i64, i64)> { (0..c.ex.len()).map(|j| rf.span(c, i, j)).collect() };
+    // models with an intact row in this genome (no internal stop, >= 60% of the model)
+    let mut intact: HashSet<&str> = HashSet::new();
+    let mut reads: Vec<Option<(usize, Vec<u8>, usize, Vec<u8>)>> = Vec::with_capacity(cs.len());
+    for (i, c) in cs.iter().enumerate() {
+        let sp = spans_of(i, c);
+        let r = if c.passive || c.ex.is_empty() { None } else { row_read(code, c, &sp, genome) };
+        if let (Some(r), Some(&h)) = (r.as_ref(), mid.get(&c.model)) {
+            let body = r.1.strip_suffix(b"*").unwrap_or(&r.1);
+            if r.0 == 0 && body.len() as f64 >= 0.6 * models[h].m as f64 { intact.insert(c.model.as_str()); }
+        }
+        reads.push(r);
+    }
+    // the work: (row, junction) for rows not judged before that read with stops at a junction refine routed through missing exons
+    let mut items: Vec<(usize, usize)> = Vec::new();
+    for (i, c) in cs.iter().enumerate() {
+        if o.rescue_fill { if c.passive || seen.contains(&c.gene) { continue; } }
+        else if c.passive || !seen.insert(c.gene.clone()) { continue; }
+        let Some((stops, _, _, _)) = reads[i].as_ref() else { continue };
+        if *stops == 0 || c.ex.len() < 2 || (!intact.contains(c.model.as_str()) && !(o.rescue_hmm && mid.contains_key(&c.model))) || !genome.contains_key(&c.scaffold) { continue; }
+        // a row whose model has an intact sibling row gets only the second chance (the gap fill's own exons)
+        let sib = intact.contains(c.model.as_str());
+        let has_fc = o.rescue_fill && fc.contains_key(&c.gene);
+        if sib && !has_fc { continue; }
+        if o.rescue_fill { seen.insert(c.gene.clone()); }
+        let sp = spans_of(i, c);
+        let plus = c.strand == b'+';
+        for j in 0..c.ex.len() - 1 {
+            let Some(r) = cache.get(&jx_key(c, &c.ex[j], &c.ex[j + 1])) else { continue };
+            let (ilo, ihi) = if plus { (sp[j].1 + 1, sp[j + 1].0 - 1) } else { (sp[j + 1].1 + 1, sp[j].0 - 1) };
+            let fill_here = has_fc && fc[&c.gene].iter().any(|x| x.0 > ilo && x.1 < ihi);
+            if !r.sites.ok || (r.sites.n_inner == 0 && !fill_here) { continue; }
+            if sib && !fill_here { continue; }
+            if ihi - ilo >= 60 { items.push((i, j)); }
+        }
+    }
+    let csr: &[Chain] = cs;
+    let cache_r: &HashMap<String, JxOut> = cache;
+    let cost = |n: usize| { let (i, j) = items[n]; let c = &csr[i]; (c.ex[j + 1].start - c.ex[j].end).abs().min(RESCUE_SEARCH_NT) * 10 + 1 };
+    let outs: Vec<RescueOut> = par_map(items.len(), o.threads, cost, |n, al| {
+        let (i, j) = items[n];
+        let c = &csr[i];
+        let sq = &genome[&c.scaffold];
+        let plus = c.strand == b'+';
+        let spans = spans_of(i, c);
+        let r = &cache_r[&jx_key(c, &c.ex[j], &c.ex[j + 1])];
+        let sib = intact.contains(c.model.as_str());
+        let (a, b) = (spans[j], spans[j + 1]);
+        let (ilo, ihi) = if plus { (a.1 + 1, b.0 - 1) } else { (b.1 + 1, a.0 - 1) };
+        // candidate exon sets: (start, end, k1, k2)
+        let mut cands: Vec<Vec<(i64, i64, i64, i64)>> = Vec::new();
+        let path: Vec<(i64, i64, i64, i64)> = r.sites.inner.iter().copied().filter(|x| x.0 > ilo && x.1 < ihi).collect();
+        let path_set = path.clone();
+        if !path.is_empty() { cands.push(path); }
+        let (ka, kb) = (c.ex[j].k2, c.ex[j + 1].k1);
+        for (i2, c2) in csr.iter().enumerate() {
+            if i2 == i || c2.model != c.model || c2.scaffold != c.scaffold || c2.strand != c.strand || c2.passive { continue; }
+            for e in &c2.ex { if e.start >= ilo + 20 && e.end <= ihi - 20 { cands.push(vec![(e.start, e.end, e.k1, e.k2)]); } }
+        }
+        if ihi - ilo + 1 <= RESCUE_SEARCH_NT {
+            // every single AG..GT exon, >= rescue_min_nt and <= 600 nt, >= 40 nt from either end of the intron (gene orientation)
+            let s: Vec<u8> = if plus { sq[(ilo - 1) as usize..ihi as usize].to_vec() } else { revcomp(&sq[(ilo - 1) as usize..ihi as usize]) };
+            let n = s.len() as i64;
+            let g = |x: i64| if plus { ilo + x } else { ihi - x };
+            for p in 40..n - 40 {
+                if &s[(p - 2) as usize..p as usize] != b"AG" { continue; }
+                for q in (p + o.rescue_min_nt)..(p + 600).min(n - 40) {
+                    if &s[q as usize..(q + 2) as usize] != b"GT" { continue; }
+                    let (x0, x1) = (g(p), g(q - 1));
+                    let frac = |x: i64| ka + (kb - ka) * (x - p) / (n.max(1));
+                    cands.push(vec![(x0.min(x1), x0.max(x1), frac(p).min(frac(q)), frac(p).max(frac(q)))]);
+                }
+            }
+        }
+        // second chance (rescue_fill): the fill's own exons for this row in this intron, each alone and all together (no overlaps)
+        let mut fsets: Vec<Vec<(i64, i64, i64, i64)>> = Vec::new();
+        if o.rescue_fill {
+            let mut v: Vec<(i64, i64, i64, i64)> = fc.get(&c.gene).map(|v| v.iter().copied().filter(|x| x.0 > ilo && x.1 < ihi).collect()).unwrap_or_default();
+            // the length-to-intron ceiling (Opts::rescue_fill)
+            let intron = ihi - ilo + 1;
+            v.retain(|x| { let l = x.1 - x.0 + 1; intron <= if l < 70 { 250 } else if l < 90 { 600 } else if l < 100 { 1000 } else if l < 120 { 1500 } else if l < 150 { 5000 } else if l < 200 { 15000 } else { 20000 } });
+            v.sort(); v.dedup();
+            for x in &v { fsets.push(vec![*x]); }
+            let mut all: Vec<(i64, i64, i64, i64)> = Vec::new();
+            for x in &v { if all.last().is_none_or(|l| x.0 > l.1) { all.push(*x); } }
+            if all.len() > 1 { fsets.push(all); }
+        }
+        if sib { cands.clear(); }
+        let n_cand = cands.len() + fsets.len();
+        cands.sort(); cands.dedup();
+        // the profile is scored over the junction's node range +- RESCUE_NODE_PAD
+        let (klo, khi) = (ka.min(kb) - RESCUE_NODE_PAD, ka.max(kb) + RESCUE_NODE_PAD);
+        let mut best: Option<(f64, i32, i32, Vec<(i64, i64, i64, i64)>, usize)> = None;
+        let mut best_fill: Option<(f64, i32, i32, Vec<(i64, i64, i64, i64)>, usize)> = None;
+        let mut clean = 0;
+        // the row's coding sequence before the junction (exons 0..=j) and after it (j+1..), read once; which frames keep each part
+        // stop-free (whole codons inside it; the row's last codon may be its stop, as row_read allows)
+        let ntx = |x: (i64, i64)| -> Vec<u8> { let q = &sq[(x.0 - 1) as usize..x.1 as usize]; if plus { q.to_vec() } else { revcomp(q) } };
+        let pre: Vec<u8> = spans[..=j].iter().flat_map(|&x| ntx(x)).collect();
+        let suf: Vec<u8> = spans[j + 1..].iter().flat_map(|&x| ntx(x)).collect();
+        let stop_at = |v: &[u8], q: usize| translate(code, &v[q..q + 3]) == b'*';
+        let pre_ok: Vec<bool> = (0..3).map(|f| (f..pre.len().saturating_sub(2)).step_by(3).all(|q| !stop_at(&pre, q))).collect();
+        let suf_ok: Vec<bool> = (0..3).map(|r| {
+            let qs: Vec<usize> = (r..suf.len().saturating_sub(2)).step_by(3).collect();
+            qs.iter().take(qs.len().saturating_sub(1)).all(|&q| !stop_at(&suf, q))
+        }).collect();
+        // the smallest frame in which the row with these exons added reads with no stop (row_read's choice when one exists)
+        let frame_with = |add: &[u8]| -> Option<usize> {
+            (0..3usize).find(|&f| {
+                if !pre_ok[f] || f > pre.len() { return false; }
+                let tail0 = f + 3 * ((pre.len() - f) / 3);                  // first codon not wholly inside the part before
+                let l = (pre.len() + add.len()) as i64;
+                let r = ((f as i64 - l).rem_euclid(3)) as usize;            // where the part after starts its first whole codon
+                if !suf_ok[r] || r > suf.len() { return false; }
+                let mut mid: Vec<u8> = pre[tail0..].to_vec(); mid.extend_from_slice(add); mid.extend_from_slice(&suf[..r]);
+                (0..mid.len() / 3).all(|c| !stop_at(&mid, 3 * c))
+            })
+        };
+        // an alternative row never takes back the exon its alternative replaces (alt_of = parent:start-end)
+        let replaced: Option<(i64, i64)> = c.alt_of.as_ref().and_then(|t| t.rsplit_once(':')).and_then(|(_, sp)| sp.split_once('-'))
+            .and_then(|(x, y)| Some((x.parse::<i64>().ok()?, y.parse::<i64>().ok()?)));
+        let all_sets: Vec<(bool, Vec<(i64, i64, i64, i64)>)> = fsets.into_iter().map(|x| (true, x)).chain(cands.into_iter().map(|x| (false, x))).collect();
+        for (is_fill, set) in all_sets {
+            let min_nt = if is_fill || (!path_set.is_empty() && set == path_set) { o.rescue_path_min_nt.min(o.rescue_min_nt) } else { o.rescue_min_nt };
+            if set.iter().any(|x| x.1 - x.0 + 1 < min_nt) { continue; }
+            if let Some((xs, xe)) = replaced { if set.iter().any(|x| x.0 <= xe && xs <= x.1) { continue; } }
+            let mut add: Vec<(i64, i64)> = set.iter().map(|x| (x.0, x.1)).collect();
+            add.sort_by_key(|x| if plus { x.0 } else { -x.0 });
+            let add_nt: Vec<u8> = add.iter().flat_map(|&x| ntx(x)).collect();
+            let Some(f) = frame_with(&add_nt) else { continue };
+            clean += 1;
+            // the protein across the junction only: 10 residues before the added part to 10 after
+            let total = pre.len() + add_nt.len() + suf.len();
+            let plen = (total - f) / 3;
+            let before = pre.len() as i64;
+            let added = add_nt.len() as i64;
+            let k0 = ((before - f as i64) / 3).max(0) as usize;
+            let k1 = (((before + added - f as i64) / 3).max(0) as usize).min(plen);
+            let (a0, a1) = (k0.saturating_sub(10), (k1 + 10).min(plen));
+            let nt_at = |q: usize| -> u8 { if q < pre.len() { pre[q] } else if q < pre.len() + add_nt.len() { add_nt[q - pre.len()] } else { suf[q - pre.len() - add_nt.len()] } };
+            let seg: Vec<u8> = (a0..a1).map(|r| { let q = f + 3 * r; translate(code, &[nt_at(q), nt_at(q + 1), nt_at(q + 2)]) }).collect();
+            let mut rev = seg.clone();
+            rev[k0 - a0..k1 - a0].reverse();
+            // 1: a set wins on its margin (score minus reversed), which can be no higher than its score: when the score is already
+            // below the best margin here the reversed alignments cannot change the choice and are skipped
+            // the model's own profile over the junction's nodes, Forward bits (x10 to keep the log integer)
+            let (sc, sr) = {
+                let h = mid[&c.model]; let mm = models[h].m as i64;
+                al.set(h, &models[h], klo.clamp(1, mm) as usize, khi.clamp(1, mm) as usize);
+                ((al.fwd_bits(&seg) * 10.0).round() as i32, (al.fwd_bits(&rev) * 10.0).round() as i32)
+            };
+            let m = (sc - sr) as f64;
+            let slot = if is_fill { &mut best_fill } else { &mut best };
+            if slot.as_ref().is_none_or(|b| m > b.0 || (m == b.0 && sc > b.1)) { *slot = Some((m, sc, sr, set, f)); }
+        }
+        // a fill exon that passes the profile margin wins; otherwise the usual candidates
+        let use_fill = best_fill.as_ref().is_some_and(|b| b.0 >= 10.0 * o.rescue_hmm_margin) || (best.is_none() && best_fill.is_some());
+        let best = if use_fill { best_fill } else { best };
+        let tag = format!("{}\t{}\t{}\t{}-{}\t{}-{}\t{}\t{}{}", c.gene, c.scaffold, c.strand as char, j, j + 1, ilo, ihi, n_cand, clean,
+                          if use_fill { " (fill)" } else if !sib { " (hmm)" } else { "" });
+        match best {
+            Some((m, sc, sr, set, f)) if m >= 10.0 * o.rescue_hmm_margin => {
+                let line = format!("{tag}\t{}\t{sc}\t{sr}\t{m}\tadded\n", set.iter().map(|x| format!("{}-{}:{}", x.0, x.1, x.1 - x.0 + 1)).collect::<Vec<_>>().join(";"));
+                let mut xs: Vec<(i64, i64, i64, i64)> = set.clone();
+                xs.sort_by_key(|x| if plus { x.0 } else { -x.0 });
+                let nx = xs.len() as i64;
+                // nodes: refine's own where the exon is on its path, else spread over the gap; then kept strictly between the
+                // neighbours' (first and last node both after the exon before, before the exon after: refine's junction rule)
+                let mut prev = (c.ex[j].k1, c.ex[j].k2);
+                let next = (c.ex[j + 1].k1, c.ex[j + 1].k2);
+                let mut ex: Vec<ChainExon> = Vec::new();
+                for (t, x) in xs.iter().enumerate() {
+                    let on_path = r.sites.inner.iter().any(|y| y.0 == x.0 && y.1 == x.1);
+                    let (mut k1, mut k2) = if on_path { (x.2, x.3.max(x.2)) } else {
+                        let (lo, hi) = (ka + 1, (kb - 1).max(ka + 1));
+                        let w = (hi - lo + 1).max(1);
+                        (lo + w * t as i64 / nx, (lo + w * (t as i64 + 1) / nx - 1).max(lo + w * t as i64 / nx))
+                    };
+                    let left = nx - t as i64;          // this exon and the ones after it still need room before `next`
+                    k1 = k1.max(prev.0 + 1).min(next.0 - left).max(prev.0 + 1);
+                    k2 = k2.max(prev.1 + 1).min(next.1 - left).max(prev.1 + 1).max(k1);
+                    prev = (k1, k2);
+                    ex.push(ChainExon { start: x.0, end: x.1, k1, k2, src: SRC_SPLICE, codon: 0, bits: 0.0, run: false, owes: false });
+                }
+                // the checked splice sites for the new junctions, so refine uses them instead of realigning: exon j's donor and exon j+1's
+                // acceptor as refine found them on its path, the added exons' own ends between; each added exon gets its first codon
+                let first = |e: &ChainExon| if plus { e.start } else { e.end };
+                let last = |e: &ChainExon| if plus { e.end } else { e.start };
+                let mut chainx: Vec<ChainExon> = vec![c.ex[j]]; chainx.extend(ex.iter().copied()); chainx.push(c.ex[j + 1]);
+                let mut before: i64 = spans[..=j].iter().map(|x| x.1 - x.0 + 1).sum();
+                let mut codons: Vec<i64> = Vec::new();
+                let mut synth: Vec<(String, JxOut)> = Vec::new();
+                for t in 0..chainx.len() - 1 {
+                    let (ea, eb) = (chainx[t], chainx[t + 1]);
+                    let don_g = if t == 0 { r.sites.don_g } else { last(&ea) };
+                    let acc_g = if t + 2 == chainx.len() { r.sites.acc_g } else { first(&eb) };
+                    let on = |q: i64| -> u8 {
+                        let x = sq[(q - 1) as usize].to_ascii_uppercase();
+                        if plus { x } else { match x { b'A' => b'T', b'T' => b'A', b'C' => b'G', b'G' => b'C', _ => b'N' } }
+                    };
+                    let d = if plus { 1 } else { -1 };
+                    let phase = (((before - f as i64) % 3) + 3) % 3;
+                    if t + 2 < chainx.len() {
+                        let off = (3 - phase) % 3;
+                        codons.push(if plus { eb.start + off } else { eb.end - off });
+                    }
+                    let sites = JxSites { ok: true, don_g, acc_g, don_site: [on(don_g + d), on(don_g + 2 * d)], acc_site: [on(acc_g - 2 * d), on(acc_g - d)],
+                                          phase: phase as i32, n_inner: 0, inner: Vec::new(), joined: false };
+                    synth.push((jx_key(c, &ea, &eb), JxOut { sites, pseudo: Pseudo::default(), status: "rescue", gap: (acc_g - don_g).abs() - 1, dis: Vec::new(), stopfree: f64::NAN }));
+                    if t + 1 < chainx.len() - 1 { before += eb.end - eb.start + 1; }
+                }
+                for (e, cd) in ex.iter_mut().zip(codons) { e.codon = cd; }
+                (line, Some((i, ex, synth)))
+            }
+            Some((m, sc, sr, set, _)) => (format!("{tag}\t{}\t{sc}\t{sr}\t{m}\tbelow margin\n", set.iter().map(|x| format!("{}-{}:{}", x.0, x.1, x.1 - x.0 + 1)).collect::<Vec<_>>().join(";")), None),
+            None => (format!("{tag}\t-\t-\t-\t-\tno clean set\n"), None),
+        }
+    });
+    let mut log = String::new();
+    let mut synth_all: Vec<(String, JxOut)> = Vec::new();
+    let mut adds: Vec<(usize, Vec<ChainExon>)> = Vec::new();
+    for (line, take) in outs {
+        log.push_str(&line);
+        if let Some((i, ex, synth)) = take { adds.push((i, ex)); synth_all.extend(synth); }
+    }
+    for (i, ex) in adds {
+        for e in ex {
+            if cs[i].ex.iter().any(|x| e.start <= x.end && x.start <= e.end) { continue; }
+            rescued.insert((cs[i].gene.clone(), e.start, e.end));
+            cs[i].ex.push(e);
+        }
+        // gene order: by node, then along the strand
+        let plus = cs[i].strand == b'+';
+        cs[i].ex.sort_by(|x, y| (x.k1, if plus { x.start } else { -x.start }).cmp(&(y.k1, if plus { y.start } else { -y.start })));
+    }
+    for (k, v) in synth_all { cache.insert(k, v); }
+    if tm { eprintln!("[exonfill-time]   frame_rescue: total {:.2}s; refine {:.2}s; {} broken junctions judged", t_all.elapsed().as_secs_f64(), t_refine, items.len()); }
+    log
+}
+
+
+/// refine_seed: the blocks of gap gs..ge (genomic) to align as intron only: the stretches (at least SEED_MIN_BLOCK nt), keeping `keep` nt
+/// at each end, that holds no stop-to-stop reading frame scoring at least `bits` (Forward) against nodes k1..k2, `pad` nt around each
+/// such piece.
+#[allow(clippy::too_many_arguments)]
+fn seed_cut(al: &mut Aligner, hid: usize, hmm: &Hmm, code: Code, sc: &[u8], plus: bool, gs: i64, ge: i64, k1: usize, k2: usize,
+            keep: i64, pad: i64, bits: f32) -> Vec<(i64, i64)> {
+    let n = ge - gs + 1;
+    if gs < 1 || ge as usize > sc.len() || n < 2 * keep + SEED_MIN_BLOCK || k2 < k1 { return Vec::new(); }
+    let g = &sc[(gs - 1) as usize..ge as usize];
+    let t0 = std::time::Instant::now();
+    let nt: Vec<u8> = if plus { g.to_vec() } else { revcomp(g) };
+    al.set(hid, hmm, k1, k2);
+    // covered stretches, in gene-oriented intron coords
+    let mut cov: Vec<(i64, i64)> = vec![(0, keep - 1), (n - keep, n - 1)];
+    for f in 0..3usize {
+        let mut aa = translate_frame(code, &nt, f);
+        // stop-to-stop pieces
+        let mut orfs: Vec<(usize, usize)> = Vec::new();
+        let mut start = 0usize;
+        for q in 0..=aa.len() {
+            if q == aa.len() || aa[q] == b'*' { orfs.push((start, q)); start = q + 1; }
+        }
+        for x in aa.iter_mut() { if *x == b'*' { *x = b'X'; } }
+        let dbg: Vec<i64> = std::env::var("EXONFILL_SEEDPOS").ok().map(|v| v.split(',').filter_map(|x| x.parse().ok()).filter(|&p| p >= gs && p <= ge).collect()).unwrap_or_default();
+        let mut hit = |s0: usize, q: usize, al: &mut Aligner| {
+            if !dbg.is_empty() && q - s0 >= 8 {
+                let (x0, x1) = ((f + 3 * s0) as i64, (f + 3 * q) as i64 - 1);
+                let g = |x: i64| if plus { gs + x } else { ge - x };
+                let (p0, p1) = (g(x0).min(g(x1)), g(x0).max(g(x1)));
+                if dbg.iter().any(|&p| p >= p0 && p <= p1) {
+                    eprintln!("[seedpos] gap {}-{} k {}-{} frame {} piece {}-{} len {} bits {:.2}", gs, ge, k1, k2, f, p0, p1, q - s0, al.fwd_bits(&aa[s0..q]));
+                }
+            }
+            if q - s0 >= 8 && al.fwd_bits(&aa[s0..q]) >= bits {
+                let (x0, x1) = ((f + 3 * s0) as i64, (f + 3 * q) as i64 - 1);
+                cov.push(((x0 - pad).max(0), (x1 + pad).min(n - 1)));
+            }
+        };
+        for &(s0, q) in &orfs { hit(s0, q, al); }
+    }
+    cov.sort();
+    let mut blocks: Vec<(i64, i64)> = Vec::new();
+    let mut end = -1i64;
+    for &(x0, x1) in &cov {
+        if x0 - end - 1 >= SEED_MIN_BLOCK { blocks.push((end + 1, x0 - 1)); }
+        end = end.max(x1);
+    }
+    if std::env::var_os("EXONFILL_SEEDSTATS").is_some() {
+        eprintln!("[seedstat] n {} k {} cut {} pieces {} cover {} scan_ms {:.3}", n, k2 - k1 + 1, blocks.iter().map(|b| b.1 - b.0 + 1).sum::<i64>(), cov.len() - 2,
+                  { let mut c = 0i64; let mut e = -1i64; for &(x0, x1) in &cov { if x1 > e { c += x1 - x0.max(e + 1) + 1; e = x1; } } c },
+                  t0.elapsed().as_secs_f64() * 1e3);
+    }
+    blocks.into_iter().map(|(x0, x1)| if plus { (gs + x0, gs + x1) } else { (ge - x1, ge - x0) }).collect()
+}
+
+/// shortest stretch seed_cut walls off
+const SEED_MIN_BLOCK: i64 = 500;

@@ -278,7 +278,7 @@ fn split_gap_locus() -> (Hmm, Vec<u8>, i64, i64) {
 fn split_gap_run(ak2: usize, prm: super::super::splice::Params) -> super::super::splice::SpliceResult {
     use super::super::splice::{splice, Locus, SpliceResult, SpliceWork};
     let (hmm, s, axe, bxs) = split_gap_locus();
-    let loc = Locus { dna: &s, axs: 0, axe, bxs, bxe: s.len() as i64, afo: 0, bfo: 0, k1: 1, k2: 65, ak2, bk1: 28, cut: None };
+    let loc = Locus { dna: &s, axs: 0, axe, bxs, bxe: s.len() as i64, afo: 0, bfo: 0, k1: 1, k2: 65, ak2, bk1: 28, cut: None, more: &[] };
     let mut r = SpliceResult::default();
     splice(&hmm, &loc, &prm, &mut r, &mut SpliceWork::default());
     r

@@ -573,6 +573,7 @@ fn sapphyre_tools(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(genome_splice::run::exonfill_run, m)?)?;
     m.add_function(wrap_pyfunction!(repeat_copy::repeat_copy_matches, m)?)?;
     m.add_function(wrap_pyfunction!(genome_splice::run::exonfill_model_cols, m)?)?;
+    m.add_function(wrap_pyfunction!(genome_splice::run::exonfill_junctions, m)?)?;
     m.add_function(wrap_pyfunction!(pn2codon::pn2codon, m)?)?;
 
     m.add_class::<CullTables>()?;

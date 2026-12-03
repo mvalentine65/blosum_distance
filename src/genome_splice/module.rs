@@ -19,6 +19,8 @@ use crate::blosum_tables::{BLOSUM, INVALID, XLAT};
 /// node overlap of the smaller span (the length ratio and the overlap of the
 /// larger span are the caller's: on the hit, or later on the refined exons)
 const NODES_SMALL: f64 = 0.80;
+// DEBUG 2026-12-01 (fork only, no behaviour change): rebase_tails sets this around copies(); scan then prints each hit it judges
+thread_local! { pub static TAIL_DEBUG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 /// bits a stretch's best alignment must score to be searched further
 const MIN_BITS: f32 = 5.0;
 /// bits a hit must score above its reversal, in all and per residue
@@ -86,7 +88,8 @@ fn scan(al: &mut Aligner, hmm: &Hmm, code: Code, strand: u8, x: &ChainExon, xlen
             // Forward alone settles most stretches (the bits a full run reports)
             if al.fwd_bits(&aa[s0..e0]) < MIN_BITS { continue; }
             let h = al.one(&aa[s0..e0]);
-            if h.nmatch == 0 || h.bits < MIN_BITS { continue; }
+            let dbg = TAIL_DEBUG.with(|d| d.get());
+            if h.nmatch == 0 || h.bits < MIN_BITS { if dbg { eprintln!("[tails]     frame {f} stretch {s0}-{e0} aa: best hit {:.1} bits < {MIN_BITS}", h.bits); } continue; }
             let (hs, he) = (s0 + h.rf as usize - 1, s0 + h.rl as usize - 1);
             if hs > s0 { todo.push((s0, hs)); }
             if he + 1 < e0 { todo.push((he + 1, e0)); }
@@ -96,6 +99,7 @@ fn scan(al: &mut Aligner, hmm: &Hmm, code: Code, strand: u8, x: &ChainExon, xlen
             let ov = kl.min(x.k2) - kf.max(x.k1) + 1;
             let ratio = hlen.min(xlen) as f64 / hlen.max(xlen) as f64;
             if ratio < size || (ov as f64) < NODES_SMALL * span.min(xspan) as f64 || (ov as f64) < nodes_large * span.max(xspan) as f64 {
+                if dbg { eprintln!("[tails]     frame {f} hit aa {hs}-{he} k{kf}-{kl} ({:.1} bits): REJECT size/nodes: length {hlen} vs exon {xlen} (ratio {ratio:.2}, need {size}); nodes overlap {ov} of hit {span} / exon {xspan} (need {NODES_SMALL} of smaller, {nodes_large} of larger)", h.bits); }
                 continue;
             }
             let hit = &aa[hs..=he];
@@ -103,12 +107,16 @@ fn scan(al: &mut Aligner, hmm: &Hmm, code: Code, strand: u8, x: &ChainExon, xlen
             let fwd = al.fwd_bits(hit);
             let margin = fwd - al.fwd_bits(&rev);
             let dens = margin / hlen as f32;
-            if dens < MIN_DENSITY || (margin < MIN_MARGIN && (margin < SHORT_MARGIN || dens < SHORT_DENSITY)) { continue; }
-            if is_repeat(hit, hmm, kf, kl) || tandem(&s[f + 3 * hs..f + 3 * he + 3], hmm, kf, kl) { continue; }
+            if dens < MIN_DENSITY || (margin < MIN_MARGIN && (margin < SHORT_MARGIN || dens < SHORT_DENSITY)) {
+                if dbg { eprintln!("[tails]     frame {f} hit aa {hs}-{he} k{kf}-{kl}: REJECT reversal: margin {margin:.1} bits, density {dens:.2}"); }
+                continue;
+            }
+            if is_repeat(hit, hmm, kf, kl) || tandem(&s[f + 3 * hs..f + 3 * he + 3], hmm, kf, kl) { if dbg { eprintln!("[tails]     frame {f} hit aa {hs}-{he}: REJECT repeat"); } continue; }
             let (o1, o2) = (f as i64 + 3 * hs as i64, f as i64 + 3 * he as i64 + 2);
             let (gs, ge) = if strand == b'-' { (hi - o2, hi - o1) } else { (lo + o1, lo + o2) };
             let dist = if ge < x.start { x.start - ge - 1 } else { gs - x.end - 1 };
-            if dist < MIN_DIST { continue; }
+            if dist < MIN_DIST { if dbg { eprintln!("[tails]     hit {gs}-{ge}: REJECT within {MIN_DIST} nt of the exon"); } continue; }
+            if dbg { eprintln!("[tails]     frame {f} hit {gs}-{ge} k{kf}-{kl}: KEPT (length {hlen} vs {xlen}, margin {margin:.1})"); }
             if let Some(g) = gate.as_deref_mut() {
                 let stops = raw[hs..=he].iter().filter(|&&q| q == b'*').count();
                 let kept = gate_keeps(fwd, g.ratio, g.exon_bits, g.min_exon_bits);

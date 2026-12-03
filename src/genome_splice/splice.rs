@@ -85,6 +85,8 @@ pub struct Locus<'a> {
     pub ak2: usize, pub bk1: usize, // A's last node, B's first
     /// a block of the gap holding no codon, aligned as (part of) one intron: other isoforms' copies
     pub cut: Option<(i64, i64)>,
+    /// refine_seed: more such blocks, same coords
+    pub more: &'a [(i64, i64)],
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -136,7 +138,7 @@ fn lnhb(p: f32) -> f64 {
     if p > 0.0 { (p as f64).ln() * HALFBITS } else { NEG }
 }
 
-fn tables(hmm: &Hmm, loc: &Locus, prm: &Params, wall: Option<(i64, i64)>) -> Tables {
+fn tables(hmm: &Hmm, loc: &Locus, prm: &Params, walls: &[(i64, i64)]) -> Tables {
     let lp = loc.k2 - loc.k1 + 1;
     let d = loc.dna.len();
     let mut em = vec![[0f64; 22]; lp];
@@ -192,7 +194,7 @@ fn tables(hmm: &Hmm, loc: &Locus, prm: &Params, wall: Option<(i64, i64)>) -> Tab
         if core { last_core = k as i64; }
         zstart[k] = if core { -1 } else { last_core + 1 };
     }
-    if let Some((wlo, whi)) = wall {
+    for &(wlo, whi) in walls {
         for k in (wlo - WALL_SITES).max(0)..(whi + WALL_SITES).min(d as i64) {
             don[k as usize] = NEG;
             acc[k as usize] = NEG;
@@ -683,22 +685,33 @@ pub enum SpliceStatus { Ok, Big, NoPath }
 pub fn splice(hmm: &Hmm, loc: &Locus, prm: &Params, res: &mut SpliceResult, work: &mut SpliceWork) -> SpliceStatus {
     // cut WALL_SITES inside the block and ext + WALL_SITES clear of the anchors, so nearby sites survive
     let keep = prm.ext + WALL_SITES;
-    let wall = loc.cut.map(|(lo, hi)| ((lo + WALL_SITES).max(loc.axe + keep), (hi - WALL_SITES).min(loc.bxs - keep)));
-    let Some((wlo, whi)) = wall.filter(|&(lo, hi)| hi - lo > SPACER as i64) else {
-        return splice_on(hmm, loc, prm, res, work, None);
-    };
-    // the block is cut out; a spacer wall keeps any path across it one intron
-    let (l, r) = (wlo as usize, whi as usize);
-    let mut dna = Vec::with_capacity(l + SPACER + loc.dna.len() - r);
-    dna.extend_from_slice(&loc.dna[..l]);
-    dna.resize(l + SPACER, b'N');
-    dna.extend_from_slice(&loc.dna[r..]);
-    let sh = whi - wlo - SPACER as i64;
-    let short = Locus { dna: &dna, bxs: loc.bxs - sh, bxe: loc.bxe - sh, cut: None, ..*loc };
-    let st = splice_on(hmm, &short, prm, res, work, Some((wlo, wlo + SPACER as i64)));
-    // back to full-locus coords: everything right of the spacer moves by sh
-    let at = wlo + SPACER as i64;
-    let m = |x: i64| if x >= at { x + sh } else { x };
+    let mut walls: Vec<(i64, i64)> = loc.cut.iter().chain(loc.more.iter())
+        .map(|&(lo, hi)| ((lo + WALL_SITES).max(loc.axe + keep), (hi - WALL_SITES).min(loc.bxs - keep)))
+        .filter(|&(lo, hi)| hi - lo > SPACER as i64).collect();
+    if walls.is_empty() { return splice_on(hmm, loc, prm, res, work, &[]); }
+    walls.sort();
+    // overlapping blocks: merged
+    let mut mw: Vec<(i64, i64)> = Vec::with_capacity(walls.len());
+    for w in walls { match mw.last_mut() { Some(l) if w.0 <= l.1 => l.1 = l.1.max(w.1), _ => mw.push(w) } }
+    // each block is cut out; a spacer wall keeps any path across it one intron
+    let mut dna = Vec::with_capacity(loc.dna.len());
+    let (mut prev, mut tot) = (0usize, 0i64);
+    let mut sw: Vec<(i64, i64)> = Vec::with_capacity(mw.len()); // spacers, short-locus coords
+    let mut shifts: Vec<(i64, i64)> = Vec::with_capacity(mw.len()); // (short coord right of the spacer, cumulative shift)
+    for &(wlo, whi) in &mw {
+        dna.extend_from_slice(&loc.dna[prev..wlo as usize]);
+        let s0 = dna.len() as i64;
+        dna.resize(dna.len() + SPACER, b'N');
+        sw.push((s0, s0 + SPACER as i64));
+        tot += whi - wlo - SPACER as i64;
+        shifts.push((s0 + SPACER as i64, tot));
+        prev = whi as usize;
+    }
+    dna.extend_from_slice(&loc.dna[prev..]);
+    let short = Locus { dna: &dna, bxs: loc.bxs - tot, bxe: loc.bxe - tot, cut: None, more: &[], ..*loc };
+    let st = splice_on(hmm, &short, prm, res, work, &sw);
+    // back to full-locus coords: everything right of a spacer moves by the cut-out length so far
+    let m = |x: i64| x + shifts.iter().rev().find(|s| x >= s.0).map_or(0, |s| s.1);
     for s in &mut res.segs { *s = (m(s.0), m(s.1)); }
     for e in &mut res.exons { e.lo = m(e.lo); e.hi = m(e.hi); e.acc = m(e.acc); e.don = m(e.don); }
     for x in &mut res.dis { x.pos = m(x.pos); }
@@ -706,22 +719,23 @@ pub fn splice(hmm: &Hmm, loc: &Locus, prm: &Params, res: &mut SpliceResult, work
 }
 
 /// wall: locus bases [lo, hi) only an intron may cross, with no splice site near
-fn splice_on(hmm: &Hmm, loc: &Locus, prm: &Params, res: &mut SpliceResult, work: &mut SpliceWork, wall: Option<(i64, i64)>) -> SpliceStatus {
+fn splice_on(hmm: &Hmm, loc: &Locus, prm: &Params, res: &mut SpliceResult, work: &mut SpliceWork, walls: &[(i64, i64)]) -> SpliceStatus {
     *res = SpliceResult::default();
     let d = loc.dna.len();
     let cells = (loc.k2 - loc.k1 + 2) * (d + 1);
     if cells as i64 > prm.max_cells { return SpliceStatus::Big; }
-    let t = tables(hmm, loc, prm, wall);
+    let t = tables(hmm, loc, prm, walls);
     work.prepare(cells, d);
     let ra = (loc.ak2 as i64 - loc.k1 as i64 + 1) - prm.slack;
     let rb = (loc.bk1 as i64 - loc.k1 as i64 + 1) + prm.slack;
     let in_gap: Vec<bool> = (0..=d as i64).map(|k| k >= 3 && k - 3 >= loc.axe && k - 3 < loc.bxs).collect();
     let gapb: Vec<bool> = (0..=d as i64).map(|p| p >= loc.axe && p < loc.bxs).collect();
     let no_bar = vec![false; d + 1];
-    let (wlo, whi) = wall.unwrap_or((0, 0));
-    let wl: Vec<bool> = (0..=d as i64).map(|k| k >= wlo && k < whi).collect();
+    let (wlo, whi) = if walls.is_empty() { (0, 0) } else { (walls[0].0, walls[walls.len() - 1].1) };
+    let mut wl = vec![false; d + 1];
+    for &(a, b) in walls { for k in a.max(0)..b.min(d as i64 + 1) { wl[k as usize] = true; } }
     // codon ending at k covers bases k-3..k
-    let walled = |ok: &mut Vec<bool>| if whi > wlo { for k in (wlo + 1).max(0)..=(whi + 2).min(d as i64) { ok[k as usize] = false; } };
+    let walled = |ok: &mut Vec<bool>| for &(wlo, whi) in walls { for k in (wlo + 1).max(0)..=(whi + 2).min(d as i64) { ok[k as usize] = false; } };
     let ins_stop = prm.stop > -100.0;
     let flo = loc.axe + prm.ext;
     let fhi = loc.bxs - prm.ext;

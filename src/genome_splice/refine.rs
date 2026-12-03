@@ -20,13 +20,15 @@ pub struct JxSites {
     pub acc_site: [u8; 2],
     pub phase: i32,
     pub n_inner: i64,
+    /// frame_rescue: the path's exons between the anchors: genomic start, end, first and last node
+    pub inner: Vec<(i64, i64, i64, i64)>,
     /// the path runs from A into B as one exon, with no frameshift or stop
     pub joined: bool,
 }
 
 impl Default for JxSites {
     fn default() -> Self {
-        JxSites { ok: false, don_g: 0, acc_g: 0, don_site: *b"--", acc_site: *b"--", phase: -1, n_inner: 0, joined: false }
+        JxSites { ok: false, don_g: 0, acc_g: 0, don_site: *b"--", acc_site: *b"--", phase: -1, n_inner: 0, inner: Vec::new(), joined: false }
     }
 }
 
@@ -46,6 +48,10 @@ pub fn junction_sites(jx: &Junction, wlo: i64, anchors: bool) -> JxSites {
     if b.acc >= 1 { js.acc_site = [dna[b.acc as usize - 1], dna[b.acc as usize]]; }
     js.phase = b.phase;
     js.n_inner = n as i64 - 2;
+    js.inner = jx.res.exons[1..n - 1].iter().map(|x| {
+        let (p, q) = (wlo - 1 + jx.pos(x.lo), wlo - 1 + jx.pos(x.hi));
+        (p.min(q), p.max(q), x.kf, x.kl)
+    }).collect();
     js.ok = true;
     js
 }

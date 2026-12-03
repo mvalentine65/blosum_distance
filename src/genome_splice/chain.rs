@@ -177,7 +177,10 @@ pub(crate) fn right_bound(iv: &[(i64, i64)], pos: i64, l: i64) -> i64 {
 }
 
 /// only: build just these (chain, GAP|LEAD|TRAIL) windows; GAP means all of that chain's gaps
-pub fn chain_windows(cs: &[Chain], genome: &HashMap<String, Vec<u8>>, o: &ChainOpts, only: Option<&HashSet<(usize, u8)>>) -> Vec<Window> {
+/// new_gaps: (row, start, end) of exons just added at a row end; a row listed there also gets the gap windows
+/// next to that exon (only those), whatever `only` says
+pub fn chain_windows(cs: &[Chain], genome: &HashMap<String, Vec<u8>>, o: &ChainOpts, only: Option<&HashSet<(usize, u8)>>,
+                     new_gaps: Option<&HashSet<(usize, i64, i64)>>) -> Vec<Window> {
     let mut iv: HashMap<&str, Vec<(i64, i64)>> = HashMap::new();
     for c in cs {
         let v = iv.entry(c.scaffold.as_str()).or_default();
@@ -190,9 +193,12 @@ pub fn chain_windows(cs: &[Chain], genome: &HashMap<String, Vec<u8>>, o: &ChainO
         if c.ex.is_empty() || c.passive { continue; }
         let l = s.len() as i64;
         let ivs = &iv[c.scaffold.as_str()];
-        if !c.flank_only && only.is_none_or(|s| s.contains(&(i, GAP))) {
+        let all_gaps = only.is_none_or(|s| s.contains(&(i, GAP)));
+        let is_new = |e: &ChainExon| new_gaps.is_some_and(|s| s.contains(&(i, e.start, e.end)));
+        if !c.flank_only && (all_gaps || c.ex.iter().any(|e| is_new(e))) {
             for j in 1..c.ex.len() {
                 let (a, b) = (&c.ex[j - 1], &c.ex[j]);
+                if !all_gaps && !is_new(a) && !is_new(b) { continue; }
                 let miss = b.k1 - a.k2 - 1;
                 if miss < o.min_gap || miss >= o.max_gap { continue; }
                 let gs = if a.start < b.start { a.end + 1 } else { b.end + 1 };

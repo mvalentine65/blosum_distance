@@ -154,13 +154,15 @@ pub struct Opts {
     pub threads: usize,
 }
 
+/// Defaults: frame rescue (profile, second chance), own-tail search, end gap, refine band tolerance 60 with the inner band, and
+/// seeded refine (5 kb) and fill (20 kb) are on; each can be turned off by its option.
 impl Default for Opts {
     fn default() -> Self {
         Opts {
             orf: OrfOpts { margin: 5, min_aa: 10, thr: 1.0, near: 100, revthr: 3.0, minm: 12, all: false, decoy: false, overlap: 0, anchored: false, rank: false, runs: true },
             chain: ChainOpts { min_gap: 10, max_gap: 1000, max_end: 250, flank: 15000, share: true, siblings: true },
             prm: Params::default(),
-            fill_margin: -6.3, min_seg: 30, short_frame_seg: 24, keep: 30, min_strict: 2, splice: true, min_rev: 0.0, orf_fs_bits: 7.0, ends: true, score_full: false, stop_sites: true, stop_margin: f64::INFINITY, join: true, flank_rounds: 3, module: true, alt_size: 0.75, alt_nodes_large: 0.75, alt_refined: true, alt_score_ratio: 0.15, alt_min_exon_bits: 10.0, sibfill: true, refine_stop: -4.0, refine_fs: f64::NAN, split_fs: true, lead: true, cache: true, refine_band: 1000, refine_band_tol: 3, end_gap: false, tail_search: false, tail_cover: 0.0, tail_own_only: false, refine_band_inner: false, refine_seed: 0, refine_seed_bits: 3.0, refine_seed_pad: 300, fill_seed: 0, fill_seed_bits: 3.0, frame_rescue: false, rescue_min_nt: 30, rescue_hmm: false, rescue_hmm_margin: 4.0, rescue_path_min_nt: 30, rescue_fill: false,
+            fill_margin: -6.3, min_seg: 30, short_frame_seg: 24, keep: 30, min_strict: 2, splice: true, min_rev: 0.0, orf_fs_bits: 7.0, ends: true, score_full: false, stop_sites: true, stop_margin: f64::INFINITY, join: true, flank_rounds: 3, module: true, alt_size: 0.75, alt_nodes_large: 0.75, alt_refined: true, alt_score_ratio: 0.15, alt_min_exon_bits: 10.0, sibfill: true, refine_stop: -4.0, refine_fs: f64::NAN, split_fs: true, lead: true, cache: true, refine_band: 1000, refine_band_tol: 60, end_gap: true, tail_search: true, tail_cover: 0.8, tail_own_only: true, refine_band_inner: true, refine_seed: 5000, refine_seed_bits: 3.0, refine_seed_pad: 300, fill_seed: 20000, fill_seed_bits: 3.0, frame_rescue: true, rescue_min_nt: 30, rescue_hmm: true, rescue_hmm_margin: 4.0, rescue_path_min_nt: 12, rescue_fill: true,
             threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
         }
     }

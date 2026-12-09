@@ -468,43 +468,21 @@ pub fn orf_window(al: &mut Aligner, hmm_id: usize, hmm: &Hmm, code: Code, o: &Or
             }
         }
     }
-    // by bits; a piece that owes its intron displaces none that owes nothing
+    // by bits; a piece that owes its intron displaces none that owes nothing. A piece goes when it overlaps one kept before
+    // it by over half the shorter node span, or the two lie in crossed order (one first along the window, coding
+    // orientation, the other first in the model): crossed pieces cannot both be exons of this gene.
     cands.sort_by(|x, y| x.owes.cmp(&y.owes).then(y.bits.partial_cmp(&x.bits).unwrap_or(std::cmp::Ordering::Equal)));
     for k in 0..cands.len() {
         if !cands[k].kept { continue; }
-        for kk in 0..k {
-            if !cands[kk].kept { continue; }
-            let ov = cands[k].kl.min(cands[kk].kl) - cands[k].kf.max(cands[kk].kf) + 1;
-            let sh = (cands[k].kl - cands[k].kf).min(cands[kk].kl - cands[kk].kf) + 1;
-            if 2 * ov > sh { cands[k].kept = false; break; }
-        }
-    }
-    // kept pieces must follow one another the same way along the window (coding orientation) and the model: two pieces
-    // in crossed order cannot both be exons of this gene. Keep the best-scoring set in order (sum of bits), drop the rest.
-    {
-        let mut idx: Vec<usize> = (0..cands.len()).filter(|&n| cands[n].kept && cands[n].nmatch > 0).collect();
-        if idx.len() > 1 {
-            idx.sort_by_key(|&n| (cands[n].slo, cands[n].shi));
-            let m = idx.len();
-            let (mut sum, mut from) = (vec![0f32; m], vec![usize::MAX; m]);
-            for i in 0..m {
-                let ci = cands[idx[i]];
-                sum[i] = ci.bits;
-                for j in 0..i {
-                    let cj = cands[idx[j]];
-                    if cj.slo < ci.slo && cj.kf < ci.kf && cj.kl < ci.kl && sum[j] + ci.bits > sum[i] {
-                        sum[i] = sum[j] + ci.bits;
-                        from[i] = j;
-                    }
-                }
-            }
-            let mut best = 0;
-            for i in 1..m { if sum[i] > sum[best] { best = i; } }
-            let mut on = vec![false; m];
-            let mut i = best;
-            loop { on[i] = true; if from[i] == usize::MAX { break; } i = from[i]; }
-            for k in 0..m { if !on[k] { cands[idx[k]].kept = false; cands[idx[k]].run = false; } }
-        }
+        let x = cands[k];
+        let clash = |y: &Cand| {
+            let ov = x.kl.min(y.kl) - x.kf.max(y.kf) + 1;
+            let sh = (x.kl - x.kf).min(y.kl - y.kf) + 1;
+            let (a, b) = if x.slo < y.slo { (&x, y) } else { (y, &x) };
+            let crossed = x.nmatch > 0 && y.nmatch > 0 && x.slo != y.slo && !(a.kf < b.kf && a.kl < b.kl);
+            2 * ov > sh || crossed
+        };
+        if cands[..k].iter().any(|y| y.kept && clash(y)) { cands[k].kept = false; }
     }
     for c in &cands {
         if !c.kept && !o.all { continue; }

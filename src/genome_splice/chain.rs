@@ -314,13 +314,21 @@ pub fn chain_junctions(cs: &[Chain]) -> Vec<(usize, usize, usize)> {
 }
 
 /// Add a recovered exon unless it overlaps an exon of the chain on the genome,
-/// or over half the shorter node span; keeps model order.
+/// or over half the shorter node span, or lies out of order: the chain's exons
+/// either side of it in the model must lie either side of it along the gene.
+/// Keeps model order.
 pub fn add_exon(c: &mut Chain, e: &ChainExon) -> bool {
     for x in &c.ex {
         if e.start <= x.end && x.start <= e.end { return false; }
         let ov = e.k2.min(x.k2) - e.k1.max(x.k1) + 1;
         if 2 * ov > (e.k2 - e.k1).min(x.k2 - x.k1) + 1 { return false; }
     }
+    // position along the gene (coding orientation); no two exons overlap on the genome here
+    let at = |x: &ChainExon| if c.strand == b'-' { -x.end } else { x.start };
+    let key = (e.k1, e.start);
+    let prev = c.ex.iter().filter(|x| (x.k1, x.start) < key).max_by_key(|x| (x.k1, x.start));
+    let next = c.ex.iter().filter(|x| (x.k1, x.start) > key).min_by_key(|x| (x.k1, x.start));
+    if prev.is_some_and(|p| at(p) > at(e)) || next.is_some_and(|n| at(n) < at(e)) { return false; }
     c.ex.push(*e);
     sort_exons(&mut c.ex);
     true

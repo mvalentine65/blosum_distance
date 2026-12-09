@@ -38,6 +38,32 @@ fn test_sibling_mask_leaves_the_slot_open_for_a_lone_partial_exon() {
 }
 
 #[test]
+fn test_add_exon_keeps_the_chain_in_gene_order() {
+    for strand in [b'+', b'-'] {
+        // exons of nodes 1-50 and 101-150, 10 kb apart along the gene
+        let (a, b) = if strand == b'+' { (ex(1000, 1149, 1, 50), ex(11000, 11149, 101, 150)) }
+                     else { (ex(11000, 11149, 1, 50), ex(1000, 1149, 101, 150)) };
+        let mut c = row("r#0", vec![a, b]);
+        c.strand = strand;
+        sort_exons(&mut c.ex);
+        // nodes 51-100 between them on the genome: joins
+        let mid = ex(6000, 6149, 51, 100);
+        assert!(add_exon(&mut c, &mid), "strand {}", strand as char);
+        assert_eq!(c.ex.iter().map(|x| x.k1).collect::<Vec<_>>(), vec![1, 51, 101]);
+        // nodes 151-200, but between the first two exons on the genome: out of order, refused
+        let mut c = row("r#0", vec![a, b]);
+        c.strand = strand;
+        sort_exons(&mut c.ex);
+        let behind = if strand == b'+' { ex(3000, 3149, 151, 200) } else { ex(9000, 9149, 151, 200) };
+        assert!(!add_exon(&mut c, &behind), "strand {}", strand as char);
+        assert_eq!(c.ex.len(), 2);
+        // nodes 151-200 past the last exon along the gene: joins
+        let past = if strand == b'+' { ex(16000, 16149, 151, 200) } else { ex(200, 349, 151, 200) };
+        assert!(add_exon(&mut c, &past), "strand {}", strand as char);
+    }
+}
+
+#[test]
 fn test_sibling_mask_masks_the_slot_before_a_full_length_alternative() {
     let r0 = vec![ex(A.0, A.1, A.2, A.3), ex(20000, 20287, 613, 708), ex(NEXT.0, NEXT.1, NEXT.2, NEXT.3)];
     assert_eq!(mask_of(r0), Some((VAR.0, VAR.1)));

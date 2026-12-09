@@ -50,6 +50,43 @@ fn search(al: &mut Aligner, hmm: &Hmm, w: &[u8], strand: u8, cache: Option<&OrfC
     (out, format!("{kept:?}"))
 }
 
+/// The exons orf_window keeps from `w` on `strand`, as (window start, model first node).
+fn kept_pieces(al: &mut Aligner, hmm: &Hmm, w: &[u8], strand: u8) -> Vec<(i64, i64)> {
+    let o = OrfOpts { margin: 5, min_aa: 10, thr: 1.0, near: 100, revthr: 3.0, minm: 12, all: false, decoy: false,
+                      overlap: 0, anchored: false, rank: false, runs: true };
+    let (mut out, mut kept) = (String::new(), Vec::new());
+    orf_window(al, 0, hmm, code(1).unwrap(), &o, "w0", "g\ts\t+", 0, strand, 1, hmm.m as i64, 1, w.len() as i64, w,
+               false, false, &mut out, &mut kept, None);
+    kept.iter().map(|e| (e.start, e.k1)).collect()
+}
+
+#[test]
+fn test_orf_window_keeps_no_pieces_in_crossed_order() {
+    let hmm = model(PEP);
+    let (a, b) = (&PEP[..32], &PEP[32..]);
+    let spacer = b"TAACCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCTAG".to_vec();
+    let window = |first: &[u8], second: &[u8]| {
+        let mut w = spacer.clone();
+        w.extend(back(first));
+        w.extend(&spacer);
+        w.extend(back(second));
+        w.extend(&spacer);
+        w
+    };
+    let rc = |w: &[u8]| -> Vec<u8> { w.iter().rev().map(|&b| match b { b'A' => b'T', b'T' => b'A', b'C' => b'G', _ => b'C' }).collect() };
+    let mut al = Aligner::default();
+    // the model's two halves in order along the window: both stay
+    let ordered = window(a, b);
+    for (seq, strand) in [(ordered.clone(), b'+'), (rc(&ordered), b'-')] {
+        assert_eq!(kept_pieces(&mut al, &hmm, &seq, strand).len(), 2, "strand {}", strand as char);
+    }
+    // the second half before the first: one exon of the pair cannot follow the other, so only one stays
+    let crossed = window(b, a);
+    for (seq, strand) in [(crossed.clone(), b'+'), (rc(&crossed), b'-')] {
+        assert_eq!(kept_pieces(&mut al, &hmm, &seq, strand).len(), 1, "strand {}", strand as char);
+    }
+}
+
 #[test]
 fn test_orf_window_reads_the_same_from_its_cache() {
     let hmm = model(PEP);

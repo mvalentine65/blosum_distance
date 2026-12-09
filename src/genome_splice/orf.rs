@@ -479,6 +479,33 @@ pub fn orf_window(al: &mut Aligner, hmm_id: usize, hmm: &Hmm, code: Code, o: &Or
             if 2 * ov > sh { cands[k].kept = false; break; }
         }
     }
+    // kept pieces must follow one another the same way along the window (coding orientation) and the model: two pieces
+    // in crossed order cannot both be exons of this gene. Keep the best-scoring set in order (sum of bits), drop the rest.
+    {
+        let mut idx: Vec<usize> = (0..cands.len()).filter(|&n| cands[n].kept && cands[n].nmatch > 0).collect();
+        if idx.len() > 1 {
+            idx.sort_by_key(|&n| (cands[n].slo, cands[n].shi));
+            let m = idx.len();
+            let (mut sum, mut from) = (vec![0f32; m], vec![usize::MAX; m]);
+            for i in 0..m {
+                let ci = cands[idx[i]];
+                sum[i] = ci.bits;
+                for j in 0..i {
+                    let cj = cands[idx[j]];
+                    if cj.slo < ci.slo && cj.kf < ci.kf && cj.kl < ci.kl && sum[j] + ci.bits > sum[i] {
+                        sum[i] = sum[j] + ci.bits;
+                        from[i] = j;
+                    }
+                }
+            }
+            let mut best = 0;
+            for i in 1..m { if sum[i] > sum[best] { best = i; } }
+            let mut on = vec![false; m];
+            let mut i = best;
+            loop { on[i] = true; if from[i] == usize::MAX { break; } i = from[i]; }
+            for k in 0..m { if !on[k] { cands[idx[k]].kept = false; cands[idx[k]].run = false; } }
+        }
+    }
     for c in &cands {
         if !c.kept && !o.all { continue; }
         let (mut slo, mut shi) = (c.slo, c.shi);

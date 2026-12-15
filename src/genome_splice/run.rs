@@ -313,18 +313,19 @@ fn copy_to_flank_rows(cs: &mut [Chain]) {
     for (i, x) in add { add_exon(&mut cs[i], &x); }
 }
 
-/// most and fewest junctions the acceptor matrix is learned from, and the nt either side read for false sites
-const LEARN_MAX: usize = 300;
+/// fewest junctions the acceptor matrix is learned from, and the nt either side read for false sites
 const LEARN_MIN: usize = 50;
 const LEARN_FLANK: i64 = 60;
 /// missing nodes (negative: shared) between the two exons of such a junction
 const LEARN_GAP: (i64, i64) = (-5, 0);
 
-/// The acceptor matrix of this genome: learned from junctions between search-stage exons whose
-/// nodes meet, refined first under the pooled matrix and kept in cache; the pooled matrix when
-/// fewer than LEARN_MIN are found. Also the log rows.
-fn learn_sites(cs: &[Chain], models: &[Hmm], mid: &HashMap<String, usize>, genome: &HashMap<String, Vec<u8>>, o: &Opts,
-               cache: &mut HashMap<String, JxOut>) -> (AccTable, String) {
+/// The acceptor matrix of this genome: learned from every junction between search-stage exons whose
+/// nodes meet, refined under the pooled matrix in a cache of its own (the run then refines them again
+/// under the learned matrix); the pooled matrix when fewer than LEARN_MIN are found. Also the log rows.
+/// All junctions, not a sample: a sample picked by position in the chain list moved with any change
+/// to any row of the genome, and 300 junctions gave a noisy matrix.
+fn learn_sites(cs: &[Chain], models: &[Hmm], mid: &HashMap<String, usize>, genome: &HashMap<String, Vec<u8>>, o: &Opts)
+               -> (AccTable, String) {
     let mut seen = HashSet::new();
     let mut tight: Vec<(usize, usize, usize)> = Vec::new();
     for (ci, ia, ib) in chain_junctions(cs) {
@@ -335,10 +336,9 @@ fn learn_sites(cs: &[Chain], models: &[Hmm], mid: &HashMap<String, usize>, genom
         if !genome.contains_key(&c.scaffold) || !mid.contains_key(&c.model) { continue; }
         if seen.insert(jx_key(c, a, b)) { tight.push((ci, ia, ib)); }
     }
-    // spread over the run
-    let step = (tight.len() / LEARN_MAX).max(1);
-    let pick: Vec<(usize, usize, usize)> = tight.into_iter().step_by(step).take(LEARN_MAX).collect();
-    refine_all(models, mid, o, cs, genome, true, false, cache, None, Some(&pick));
+    let pick = tight;
+    let mut cache: HashMap<String, JxOut> = HashMap::new();
+    refine_all(models, mid, o, cs, genome, true, false, &mut cache, None, Some(&pick));
     let (fl, last) = (LEARN_FLANK, SS3_LAST);
     let mut wins: Vec<Vec<u8>> = Vec::new();
     for &(ci, ia, ib) in &pick {
@@ -1476,7 +1476,7 @@ pub fn run(models_path: &str, chains_path: &str, genome_src: GenomeSrc, prefix: 
     // rows the rescue already judged (the second pass takes only rows new since the first)
     let mut rescue_seen: HashSet<String> = HashSet::new();
     if do_fill || do_refine {
-        let (t, log) = learn_sites(&cs, &models, &mid, &genome, o, &mut cache);
+        let (t, log) = learn_sites(&cs, &models, &mid, &genome, o);
         o.prm.acc = t;
         out.buf("acceptor").push_str(&log);
     }

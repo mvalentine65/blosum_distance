@@ -312,3 +312,15 @@ fn test_the_null_run_cut_gives_the_whole_null_run() {
         assert_eq!((whole.free, whole.null), (cut.free, cut.null));
     }
 }
+
+/// Site scores come in ln x 1.5; a path must count them in half-bits (ln x 2/ln 2), as it does the profile's.
+#[test]
+fn test_intron_charge_counts_sites_in_half_bits() {
+    let p = Params::default();
+    let at = |ss5: f64, ss3: f64| intron_charge(&p, ss5, ss3, *b"GT", *b"AG");
+    let unit = 2.0 / std::f64::consts::LN_2 / 1.5;
+    assert!((at(1.0, 0.0) - at(0.0, 0.0) - unit).abs() < 1e-9);
+    assert!((at(0.0, 1.0) - at(0.0, 0.0) - unit).abs() < 1e-9);
+    // an intron with average sites (14 together) costs what it did before the scale, within a half-bit
+    assert!((at(7.0, 7.0) - (14.0 - 30.0)).abs() < 0.5);
+}

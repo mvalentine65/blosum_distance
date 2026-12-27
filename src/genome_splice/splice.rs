@@ -5,8 +5,9 @@
 //! anchor deeper than w_in. Introns score the splice PSSMs of sites, intron open,
 //! non-canonical and GC donor penalties; phase 1/2 introns score the codon assembled
 //! across them, node-skipping ones included; 1-2 nt frameshifts and node-skipping introns are penalised. Scores are
-//! in half-bits. Intron open, minimum intron and frameshift costs take the
-//! values exonerate 2.4.0 uses. The fill stage runs it twice:
+//! in half-bits, the site scores brought to them by SITE_SCALE. Minimum intron takes
+//! the value exonerate 2.4.0 uses, intron open and frameshift costs the same less
+//! SITE_SHIFT. The fill stage runs it twice:
 //! free, and with no codon starting inside the gap (beyond ext nt of either
 //! anchor); the difference is the evidence for new exons. For detection, N
 //! codons score xsc and, when stops are barred, inserts may not hold them
@@ -19,7 +20,13 @@ use super::sites::{acceptor_default, base, cod64, splice_scores, translate, AccT
 pub const NEG: f64 = -1e18; // anything above HALF is a real score
 pub const HALF: f64 = -1e17;
 const HALFBITS: f64 = 2.0 / std::f64::consts::LN_2;
-const INTRON_OPEN: f64 = -30.0;
+/// Site scores are ln x 1.5 (sites::lod, exonerate's scale); the profile's are half-bits.
+/// This brings the sites to half-bits, so both weigh the same on a path.
+const SITE_SCALE: f64 = HALFBITS / 1.5;
+/// What the scale adds to an average intron's two sites, taken back from INTRON_OPEN and the frameshift
+/// cost, so that introns, frameshifts and codons keep their balance.
+const SITE_SHIFT: f64 = -13.0;
+const INTRON_OPEN: f64 = -30.0 + SITE_SHIFT;
 const NONCANON: f64 = -30.0;
 // what the donor table leaves of a GC donor's rarity among annotated introns
 const GC_DONOR: f64 = -9.0;
@@ -29,7 +36,7 @@ pub const MIN_INTRON: usize = 30;
 /// and what a GC donor or a site that is not GT/GC or AG adds.
 pub fn intron_charge(prm: &Params, ss5: f64, ss3: f64, don: [u8; 2], acc: [u8; 2]) -> f64 {
     let gt_gc = don == *b"GT" || don == *b"GC";
-    ss5 + ss3 + INTRON_OPEN + if don == *b"GC" { prm.gc_donor } else { 0.0 }
+    (ss5 + ss3) * SITE_SCALE + INTRON_OPEN + if don == *b"GC" { prm.gc_donor } else { 0.0 }
         + if gt_gc { 0.0 } else { NONCANON } + if acc == *b"AG" { 0.0 } else { NONCANON }
 }
 const SKIP_INTRON: usize = 60;
@@ -71,7 +78,7 @@ pub struct Params {
 
 impl Default for Params {
     fn default() -> Self {
-        Params { stop: -1000.0, fs: -28.0, skip_open: -20.0, gc_donor: GC_DONOR, w_in: 60, ext: 45, max_cells: 40_000_000, xsc: -4.0, slack: 15, null_run: true, min_gap_nt: 30, null_cut: 150, null_only: false, acc: acceptor_default(), code: STANDARD }
+        Params { stop: -1000.0, fs: -28.0 + SITE_SHIFT, skip_open: -20.0, gc_donor: GC_DONOR, w_in: 60, ext: 45, max_cells: 40_000_000, xsc: -4.0, slack: 15, null_run: true, min_gap_nt: 30, null_cut: 150, null_only: false, acc: acceptor_default(), code: STANDARD }
     }
 }
 
@@ -188,8 +195,8 @@ fn tables(hmm: &Hmm, loc: &Locus, prm: &Params, walls: &[(i64, i64)]) -> Tables 
         let gc = if gt_gc && nxt == 1 { prm.gc_donor } else { 0.0 };
         let ag = prv == 0 && tb[k] == 2;
         if !core {
-            don[k] = ss5[k] + INTRON_OPEN + gc + if gt_gc { 0.0 } else { NONCANON };
-            acc[k] = ss3[k] + if ag { 0.0 } else { NONCANON };
+            don[k] = ss5[k] * SITE_SCALE + INTRON_OPEN + gc + if gt_gc { 0.0 } else { NONCANON };
+            acc[k] = ss3[k] * SITE_SCALE + if ag { 0.0 } else { NONCANON };
         }
         if core { last_core = k as i64; }
         zstart[k] = if core { -1 } else { last_core + 1 };

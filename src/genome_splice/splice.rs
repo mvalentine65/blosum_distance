@@ -17,6 +17,9 @@
 use super::hmm::{Hmm, DD, DM, MD, MM};
 use super::sites::{acceptor_default, base, cod64, splice_scores, translate, AccTable, Code, RES_STOP, RES_X, STANDARD};
 
+#[cfg(target_arch = "x86_64")]
+mod lanes;
+
 pub const NEG: f64 = -1e18; // anything above HALF is a real score
 pub const HALF: f64 = -1e17;
 const HALFBITS: f64 = 2.0 / std::f64::consts::LN_2;
@@ -329,17 +332,10 @@ unsafe fn fold_avx<const N: usize>(o: &[f64; N], od: &[i32; N], a: f64, em: &[f6
 fn kernel(t: &Tables, ok: &[bool], in_gap: &[bool], wl: &[bool], bar: &[bool], gapb: &[bool], ra: i64, rb: i64, fs: f64, skip_open: f64, ins_stop: bool, p: &mut SpliceWork) {
     #[cfg(target_arch = "x86_64")]
     if super::avx::available() {
-        // same code, compiled for AVX2; plain adds and compares, so results match
-        return unsafe { kernel_avx2(t, ok, in_gap, wl, bar, gapb, ra, rb, fs, skip_open, ins_stop, p) };
+        // four rows at a time; the same adds and compares, so results match
+        return unsafe { lanes::kernel(t, ok, in_gap, wl, bar, gapb, ra, rb, fs, skip_open, ins_stop, p) };
     }
     kernel_body::<false>(t, ok, in_gap, wl, bar, gapb, ra, rb, fs, skip_open, ins_stop, p)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn kernel_avx2(t: &Tables, ok: &[bool], in_gap: &[bool], wl: &[bool], bar: &[bool], gapb: &[bool], ra: i64, rb: i64, fs: f64, skip_open: f64, ins_stop: bool, p: &mut SpliceWork) {
-    kernel_body::<true>(t, ok, in_gap, wl, bar, gapb, ra, rb, fs, skip_open, ins_stop, p)
 }
 
 /// wl: bases of the cut wall, which only an intron may consume; bar: bases no codon may use (the null run's barred
@@ -364,14 +360,18 @@ fn kernel_body<const AVX: bool>(t: &Tables, ok: &[bool], in_gap: &[bool], wl: &[
     // node-skipping introns after 1 or 2 bases of a split codon
     let (mut il1, mut il2) = (vec![neg; nr], vec![neg; nr]);
     // open split-codon entries per row: o1, o1d, o2, o2d
-    let mut ost = vec![([neg; 4], [-1i32; 4], [neg; 16], [-1i32; 16]); lp + 1];
+    let mut ost = vec![([neg; 4], [-1i32; 4], [neg; 16], [-1i32; 16], neg, neg); lp + 1];
     // per row, emissions regrouped by the acceptor-side bases: [x*4 + b] then 64 + [y*16 + c]
     let mut em12 = vec![[0f64; 128]; lp + 1];
+    // best emission of each em12 group: [x] over b, then 16 + [y] over c
+    let mut emx = vec![[neg; 20]; lp + 1];
     for r in 0..lp {
         let mut emr = [0f64; 64];
         for i in 0..64 { emr[i] = t.em[r][t.cod64[i]]; }
         for b in 0..4 { for x in 0..16 { em12[r][x * 4 + b] = emr[b * 16 + x]; } }
         for c in 0..16 { for y in 0..4 { em12[r][64 + y * 16 + c] = emr[(c >> 2) * 16 + (c & 3) * 4 + y]; } }
+        for x in 0..16 { emx[r][x] = em12[r][x * 4..x * 4 + 4].iter().copied().fold(neg, f64::max); }
+        for y in 0..4 { emx[r][16 + y] = em12[r][64 + y * 16..80 + y * 16].iter().copied().fold(neg, f64::max); }
     }
     let tb = &t.tb;
     let (codaa, don, acc, zst) = (&t.codaa, &t.don, &t.acc, &t.zstart);
@@ -388,7 +388,7 @@ fn kernel_body<const AVX: bool>(t: &Tables, ok: &[bool], in_gap: &[bool], wl: &[
             // split codons opened or folded in this row are matched by node r+1
             let next_anchor = ((r + 1) as i64) <= ra || ((r + 1) as i64) >= rb;
             let (t_mx, t_xx) = if r > 0 { (t.t[2][r - 1], t.t[6][r - 1]) } else { (neg, neg) };
-            let (mut o1, mut o1d, mut o2, mut o2d) = ost[r];
+            let (mut o1, mut o1d, mut o2, mut o2d, mut m1, mut m2) = ost[r];
 
             for k in k0..k1 {
                 let q = ro + k;
@@ -501,25 +501,32 @@ fn kernel_body<const AVX: bool>(t: &Tables, ok: &[bool], in_gap: &[bool], wl: &[
                 let (mut h1v, mut h1d, mut h2v, mut h2d) = (neg, -1i32, neg, -1i32);
                 if z >= 0 {
                     if ki - 1 < z || k == 0 {
-                        o1 = [neg; 4]; o1d = [-1; 4]; o2 = [neg; 16]; o2d = [-1; 16];
+                        o1 = [neg; 4]; o1d = [-1; 4]; o2 = [neg; 16]; o2d = [-1; 16]; m1 = neg; m2 = neg;
                     }
                     let dd = ki - l_ + 1;
                     if dd >= z {
                         let du = dd as usize;
                         let v1 = g!(e1, cr + ((du) & RM));
-                        if v1 > half { let b = g!(tb, du - 1) as usize; if v1 > o1[b] { o1[b] = v1; o1d[b] = dd as i32; } }
+                        if v1 > half { let b = g!(tb, du - 1) as usize; if v1 > o1[b] { o1[b] = v1; o1d[b] = dd as i32; if v1 > m1 { m1 = v1; } } }
                         let v2 = g!(e2, cr + ((du) & RM));
-                        if v2 > half { let c = g!(tb, du - 2) as usize * 4 + g!(tb, du - 1) as usize; if v2 > o2[c] { o2[c] = v2; o2d[c] = dd as i32; } }
+                        if v2 > half { let c = g!(tb, du - 2) as usize * 4 + g!(tb, du - 1) as usize; if v2 > o2[c] { o2[c] = v2; o2d[c] = dd as i32; if v2 > m2 { m2 = v2; } } }
                     }
                     let ak0 = g!(acc, k);
                     if r < lp && ak0 > half && g!(tb, k + 1) < 4 && free(k + 1) {
                         let ok1 = k + 2 <= d && g!(tb, k + 2) < 4 && free(k + 2);
+                        // what a whole codon ending at column c scores in node r+1, entered from bin column c - 3: a split
+                        // codon ending there is read only when it beats this, so one whose best case does not is not folded
+                        let whole = |c: usize| -> f64 {
+                            if c < 3 || c > d { return neg; }
+                            let (bv, a) = (g!(bin, cr + ((c - 3) & RM)), g!(codaa, c));
+                            if a >= 0 && bv > half && g!(ok, c) && !(next_anchor && g!(in_gap, c)) { bv + t.em[r][a as usize] } else { neg }
+                        };
                         if ok1 {
                             let x = g!(tb, k + 1) as usize * 4 + g!(tb, k + 2) as usize;
-                            (h1v, h1d) = fold_any(AVX, &o1, &o1d, ak0, &em12[r][x * 4..64]);
+                            if m1 > half && m1 + ak0 + emx[r][x] > whole(k + 3) { (h1v, h1d) = fold_any(AVX, &o1, &o1d, ak0, &em12[r][x * 4..64]); }
                         }
                         let y = g!(tb, k + 1) as usize;
-                        (h2v, h2d) = fold_any(AVX, &o2, &o2d, ak0, &em12[r][64 + y * 16..]);
+                        if m2 > half && m2 + ak0 + emx[r][16 + y] > whole(k + 2) { (h2v, h2d) = fold_any(AVX, &o2, &o2d, ak0, &em12[r][64 + y * 16..]); }
                         // a node-skipping split intron; its codon is unscored, -2 marks it for the traceback
                         if ok1 && il1v > half && il1v + ak0 > h1v { h1v = il1v + ak0; h1d = -2; }
                         if il2v > half && il2v + ak0 > h2v { h2v = il2v + ak0; h2d = -2; }
@@ -529,7 +536,7 @@ fn kernel_body<const AVX: bool>(t: &Tables, ok: &[bool], in_gap: &[bool], wl: &[
                 s!(h2, cr + ((k) & RM), h2v); s!(h2dr, cr + ((k) & RM), h2d);
                 s!(ptr, q, w);
             }
-            ost[r] = (o1, o1d, o2, o2d);
+            ost[r] = (o1, o1d, o2, o2d, m1, m2);
         }
     }
 }

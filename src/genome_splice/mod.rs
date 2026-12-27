@@ -2,6 +2,7 @@
 //! calls, ported from the C version built inside BATH.
 
 pub mod align;
+pub mod arrays;
 #[cfg(target_arch = "x86_64")]
 pub mod avx;
 pub mod chain;

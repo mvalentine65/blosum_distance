@@ -160,6 +160,8 @@ pub struct ChainOpts {
     pub share: bool,
     /// gap windows stop at a sibling chain's alternative of either exon
     pub siblings: bool,
+    /// a row of a module array looks for its missing exons, and borrows them, only where no other module lies (arrays::others)
+    pub own: bool,
 }
 
 pub(crate) fn left_bound(iv: &[(i64, i64)], pos: i64) -> i64 {
@@ -188,6 +190,7 @@ pub fn chain_windows(cs: &[Chain], genome: &HashMap<String, Vec<u8>>, o: &ChainO
     }
     for v in iv.values_mut() { v.sort_by_key(|x| x.0); }
     let mut w: Vec<Window> = Vec::new();
+    let others = if o.own { super::arrays::others(cs) } else { Vec::new() };
     for (i, c) in cs.iter().enumerate() {
         let Some(s) = genome.get(&c.scaffold) else { continue };
         if c.ex.is_empty() || c.passive { continue; }
@@ -204,7 +207,10 @@ pub fn chain_windows(cs: &[Chain], genome: &HashMap<String, Vec<u8>>, o: &ChainO
                 let gs = if a.start < b.start { a.end + 1 } else { b.end + 1 };
                 let ge = if a.start < b.start { b.start - 1 } else { a.start - 1 };
                 if ge < gs || gs < 1 || ge > l { continue; }
-                let mask = if o.siblings { sibling_mask(cs, i, a, b, gs, ge, false) } else { None };
+                let mut mask = if o.siblings { sibling_mask(cs, i, a, b, gs, ge, false) } else { None };
+                if let Some(w) = others.get(i).and_then(|w| super::arrays::within(w, gs, ge)) {
+                    mask = Some(mask.map_or(w, |m| (m.0.min(w.0), m.1.max(w.1)))); // on top of the siblings' block
+                }
                 w.push(Window { kind: GAP, ci: i, ia: j - 1, ib: Some(j), k1: a.k2 + 1, k2: b.k1 - 1, gs, ge, also: Vec::new(), mask });
             }
         }

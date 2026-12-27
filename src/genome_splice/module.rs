@@ -73,11 +73,11 @@ fn gate_keeps(bits: f32, ratio: f32, exon_bits: f32, min_exon_bits: f32) -> bool
 /// Copies of exon x (xlen residues) in lo..hi, each with its bits over its reversal (aligner set to x's nodes).
 #[allow(clippy::too_many_arguments)]
 fn scan(al: &mut Aligner, hmm: &Hmm, code: Code, strand: u8, x: &ChainExon, xlen: usize, sc: &[u8], lo: i64, hi: i64, size: f64, nodes_large: f64,
-        mut gate: Option<&mut ScoreGate>, out: &mut Vec<(ChainExon, f32)>) {
+        frames: std::ops::Range<usize>, mut gate: Option<&mut ScoreGate>, out: &mut Vec<(ChainExon, f32)>) {
     if hi - lo + 1 < 3 * (size * xlen as f64) as i64 || hi as usize > sc.len() || lo < 1 { return; }
     let xspan = x.k2 - x.k1 + 1;
     let s = oriented(sc, lo, hi, strand);
-    for f in 0..3usize {
+    for f in frames {
         let raw = translate_frame(code, &s, f);
         let aa: Vec<u8> = raw.iter().map(|&q| if q == b'*' { b'X' } else { q }).collect();
         let mut todo = vec![(0usize, aa.len())];
@@ -155,21 +155,21 @@ pub fn alternatives(al: &mut Aligner, hid: usize, hmm: &Hmm, code: Code, c: &Cha
         if let Some((s0, s1)) = stop {
             if p.end < x.start { lo = lo.max(s1 + 1); } else { hi = hi.min(s0 - 1); }
         }
-        scan(al, hmm, code, c.strand, &x, xlen, sc, lo, hi, size, nodes_large, Some(&mut gate), &mut out);
+        scan(al, hmm, code, c.strand, &x, xlen, sc, lo, hi, size, nodes_large, 0..3, Some(&mut gate), &mut out);
     }
     out.into_iter().map(|(e, _)| e).collect()
 }
 
-/// Copies of exon x anywhere in lo..hi, each with its bits over its reversal.
+/// Copies of exon x anywhere in lo..hi in the given reading frames, each with its bits over its reversal.
 #[allow(clippy::too_many_arguments)]
 pub fn copies(al: &mut Aligner, hid: usize, hmm: &Hmm, code: Code, strand: u8, x: &ChainExon, sc: &[u8], lo: i64, hi: i64,
-              size: f64, nodes_large: f64) -> Vec<(ChainExon, f32)> {
+              size: f64, nodes_large: f64, frames: std::ops::Range<usize>) -> Vec<(ChainExon, f32)> {
     let (a, b) = (1.max(x.k1 - MARGIN), (hmm.m as i64).min(x.k2 + MARGIN));
     let mut out = Vec::new();
     if x.start < 1 || x.end as usize > sc.len() || b < a { return out; }
     al.set(hid, hmm, a as usize, b as usize);
     let (xlen, _) = exon_bits(al, code, sc, x, strand);
-    if xlen > 0 { scan(al, hmm, code, strand, x, xlen, sc, lo, hi, size, nodes_large, None, &mut out); }
+    if xlen > 0 { scan(al, hmm, code, strand, x, xlen, sc, lo, hi, size, nodes_large, frames, None, &mut out); }
     out
 }
 

@@ -563,29 +563,36 @@ fn rebase_tails(cs: &mut [Chain], models: &[Hmm], mid: &HashMap<String, usize>, 
             groups.entry((c.model.clone(), c.scaffold.clone(), c.strand, tail)).or_default().push(rows.len());
             rows.push(TailRow { ci, own, lo, hi, pos: if plus { ohi } else { -olo } });
         }
-        par_map(rows.len(), o.threads, |i| rows[i].hi - rows[i].lo, |i, al| {
-            let r = &rows[i];
-            let c = &cs[r.ci];
-            let hid = mid[&c.model];
-            let other = &taken[&(c.scaffold.as_str(), c.strand)];
-            let mut cand: Vec<Vec<(ChainExon, f32)>> = Vec::new();
-            let dbg = std::env::var_os("EXONFILL_DEBUG_TAILS").is_some();
-            if dbg { eprintln!("[tails] row {} {} {} search {}..{} ({} nt); own exons {:?}; tail exons {:?}", c.gene, c.scaffold, c.strand as char, r.lo, r.hi, r.hi - r.lo + 1,
-                               c.ex[..r.own].iter().map(|e| (e.start, e.end, e.k1, e.k2)).collect::<Vec<_>>(), c.ex[r.own..].iter().map(|e| (e.start, e.end, e.k1, e.k2)).collect::<Vec<_>>()); }
-            for x in &c.ex[r.own..] {
-                if dbg { eprintln!("[tails]   copies of tail exon {}-{} k{}-{}:", x.start, x.end, x.k1, x.k2); TAIL_DEBUG.with(|d| d.set(true)); }
-                let mut v = copies(al, hid, &models[hid], o.prm.code, c.strand, x, &genome[&c.scaffold], r.lo, r.hi, o.alt_size, o.alt_nodes_large);
+        // one tail exon at a time, for the rows that had a copy of every one before it, each reading frame on its own:
+        // a row with a long stretch to search does not hold up the rest
+        let dbg = std::env::var_os("EXONFILL_DEBUG_TAILS").is_some();
+        let mut cand: Vec<Vec<Vec<(ChainExon, f32)>>> = vec![Vec::new(); rows.len()];
+        let mut open: Vec<usize> = (0..rows.len()).collect();
+        for n in 0.. {
+            open.retain(|&i| cand[i].len() == n && rows[i].own + n < cs[rows[i].ci].ex.len());
+            if open.is_empty() { break; }
+            let got = par_map(3 * open.len(), o.threads, |t| rows[open[t / 3]].hi - rows[open[t / 3]].lo, |t, al| {
+                let r = &rows[open[t / 3]];
+                let c = &cs[r.ci];
+                let x = &c.ex[r.own + n];
+                let hid = mid[&c.model];
+                if dbg { eprintln!("[tails] row {} {} {} search {}..{}: copies of tail exon {}-{} k{}-{}, frame {}", c.gene, c.scaffold, c.strand as char, r.lo, r.hi, x.start, x.end, x.k1, x.k2, t % 3); TAIL_DEBUG.with(|d| d.set(true)); }
+                let mut v = copies(al, hid, &models[hid], o.prm.code, c.strand, x, &genome[&c.scaffold], r.lo, r.hi, o.alt_size, o.alt_nodes_large, t % 3..t % 3 + 1);
                 TAIL_DEBUG.with(|d| d.set(false));
-                let n0 = v.len();
+                let other = &taken[&(c.scaffold.as_str(), c.strand)];
                 v.retain(|(e, _)| !other.iter().any(|y| e.start <= y.1 && y.0 <= e.end));
-                if dbg { eprintln!("[tails]   -> {} kept, {} after removing those overlapping other rows' exons", n0, v.len()); }
-                if v.is_empty() { break; }
-                cand.push(v);
+                v
+            });
+            for (t, v) in got.into_iter().enumerate().collect::<Vec<_>>().chunks(3).map(|f| (f[0].0 / 3, f.iter().flat_map(|x| x.1.iter().copied()).collect::<Vec<_>>())) {
+                if !v.is_empty() { cand[open[t]].push(v); }
             }
-            let run = best_run(&cand, c.strand == b'+');
-            if dbg { eprintln!("[tails]   result: run of {} copies (needs {})", run.len(), TAIL_MIN.min(c.ex.len() - r.own)); }
+        }
+        rows.iter().zip(&cand).map(|(r, cand)| {
+            let c = &cs[r.ci];
+            let run = best_run(cand, c.strand == b'+');
+            if dbg { eprintln!("[tails] row {}: run of {} copies (needs {})", c.gene, run.len(), TAIL_MIN.min(c.ex.len() - r.own)); }
             (!run.is_empty() && run.len() >= TAIL_MIN.min(c.ex.len() - r.own)).then_some(run)
-        })
+        }).collect()
     };
     let mut probe_log = String::new();
     let mut from_probe = vec![false; rows.len()];

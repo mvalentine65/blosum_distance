@@ -1,7 +1,7 @@
 //! Exon chains in; genome and the gap and flank windows to fill, out.
 //!
 //! chains.tsv, tab separated, '#' lines ignored:
-//!   G  gene  model  scaffold  strand  k_lo  k_hi  [flank_only|passive|imx]
+//!   G  gene  model  scaffold  strand  k_lo  k_hi  [flank_only|passive|imx] [learn]
 //!   E  gene  start  end  k1  k2  [codon]
 //! codon: genomic first base (coding orientation) of one codon of the hit; it
 //! fixes the exon's reading frame. Without it the frame is found by score.
@@ -56,6 +56,8 @@ pub struct Chain {
     pub passive: bool,
     /// an IMX isoform row: gets no alternatives of its own (its base row does)
     pub imx: bool,
+    /// only read for the genome's splice sites (learn_sites), then left out of the run
+    pub learn: bool,
     /// an alternative isoform: parent chain and the start-end of the exon it replaces
     pub alt_of: Option<String>,
     /// rebased onto a recovered tail: the chain that owns it
@@ -89,7 +91,7 @@ pub fn read_chains(path: &str) -> Result<Vec<Chain>, String> {
                 gene: f[1].into(), model: f[2].into(), scaffold: f[3].into(), strand: f[4].as_bytes()[0],
                 klo: f[5].parse().unwrap_or(0), khi: f[6].parse().unwrap_or(0),
                 flank_only: f.len() >= 8 && f[7] == "flank_only", passive: f.len() >= 8 && f[7] == "passive",
-                imx: f.len() >= 8 && f[7] == "imx", alt_of: None, rebased: None, ex: Vec::new(),
+                imx: f.len() >= 8 && f[7] == "imx", learn: f[7..].contains(&"learn"), alt_of: None, rebased: None, ex: Vec::new(),
             });
         } else if f[0].starts_with('E') && f.len() >= 6 {
             if let Some(&i) = idx.get(f[1]) {

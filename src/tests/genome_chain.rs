@@ -9,7 +9,7 @@ fn ex(start: i64, end: i64, k1: i64, k2: i64) -> ChainExon {
 
 fn row(gene: &str, ex: Vec<ChainExon>) -> Chain {
     Chain { gene: gene.into(), model: "m".into(), scaffold: "s".into(), strand: b'+', klo: 1, khi: 800, flank_only: false,
-            passive: false, imx: false, alt_of: None, rebased: None, ex }
+            passive: false, imx: false, learn: false, alt_of: None, rebased: None, ex }
 }
 
 // a slot (nodes 613-708) whose sibling variant lies in the gap before row 0's variant
@@ -67,4 +67,13 @@ fn test_add_exon_keeps_the_chain_in_gene_order() {
 fn test_sibling_mask_masks_the_slot_before_a_full_length_alternative() {
     let r0 = vec![ex(A.0, A.1, A.2, A.3), ex(20000, 20287, 613, 708), ex(NEXT.0, NEXT.1, NEXT.2, NEXT.3)];
     assert_eq!(mask_of(r0), Some((VAR.0, VAR.1)));
+}
+
+#[test]
+fn test_a_chain_read_for_its_sites_only_keeps_its_other_flag() {
+    let p = std::env::temp_dir().join(format!("learn_chains_{}.tsv", std::process::id()));
+    std::fs::write(&p, "G\ta\tm\ts\t+\t1\t9\nG\tb\tm\ts\t+\t1\t9\tlearn\nG\tc\tm\ts\t+\t1\t9\tflank_only\tlearn\n").unwrap();
+    let cs = read_chains(p.to_str().unwrap()).unwrap();
+    std::fs::remove_file(&p).unwrap();
+    assert_eq!(cs.iter().map(|c| (c.learn, c.flank_only)).collect::<Vec<_>>(), [(false, false), (true, false), (true, true)]);
 }

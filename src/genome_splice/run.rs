@@ -642,7 +642,7 @@ fn tail_probes(rows: &[TailRow], cs: &[Chain], models: &[Hmm], mid: &HashMap<Str
     let mut probes: Vec<Chain> = rows.iter().enumerate().map(|(i, r)| {
         let c = &cs[r.ci];
         Chain { gene: format!("{}~tp{}", c.gene, i), model: c.model.clone(), scaffold: c.scaffold.clone(), strand: c.strand, klo: c.klo, khi: c.khi,
-                flank_only: false, passive: false, imx: false, alt_of: None, rebased: None, ex: c.ex[..r.own].to_vec() }
+                flank_only: false, passive: false, imx: false, learn: false, alt_of: None, rebased: None, ex: c.ex[..r.own].to_vec() }
     }).collect();
     let bounds: Vec<(i64, i64)> = rows.iter().map(|r| (r.lo, r.hi)).collect();
     probe_rounds(&mut probes, &bounds, models, mid, genome, o);
@@ -1487,6 +1487,7 @@ pub fn run(models_path: &str, chains_path: &str, genome_src: GenomeSrc, prefix: 
         o.prm.acc = t;
         out.buf("acceptor").push_str(&log);
     }
+    cs.retain(|c| !c.learn);
     lap("learn_sites");
     let o: &Opts = o;
     if do_fill {

@@ -9,7 +9,7 @@ fn ex(start: i64, end: i64, k1: i64, k2: i64, src: u8) -> ChainExon {
 
 fn row(gene: &str, ex: Vec<ChainExon>) -> Chain {
     Chain { gene: gene.into(), model: "AA1".into(), scaffold: "NT_033778.4".into(), strand: b'+', klo: 1, khi: 525,
-            flank_only: false, passive: false, imx: false, alt_of: None, rebased: None, ex }
+            flank_only: false, passive: false, imx: false, learn: false, alt_of: None, rebased: None, ex }
 }
 
 // Drosophila straw: exon 43037, then X1 (A/F's block) or X2 (D's and G's), then the ends
@@ -161,7 +161,7 @@ fn test_a_stop_inside_a_hit_is_kept_only_with_model_residues_past_it() {
     let a = ex(1, 150, 1, 50, SRC_INPUT);
     let b = ex(451, 495, 51, 65, SRC_ORF);
     let c = Chain { gene: "straw#0".into(), model: "straw".into(), scaffold: "s".into(), strand: b'+', klo: 1, khi: 65,
-                    flank_only: false, passive: false, imx: false, alt_of: None, rebased: None, ex: vec![a, b] };
+                    flank_only: false, passive: false, imx: false, learn: false, alt_of: None, rebased: None, ex: vec![a, b] };
     let jx_at = |g: i64| Junction { status: JxStatus::Ok, s: Vec::new(), w: sc.len() as i64, lo: 0, strand: b'+', gap: 0, d: 0, axe: 0, bxs: 0,
         res: super::super::splice::SpliceResult { dis: vec![super::super::splice::Disable { kind: DIS_STOP, pos: g - 1, n: 0, tight: true }],
                                                  ..Default::default() } };

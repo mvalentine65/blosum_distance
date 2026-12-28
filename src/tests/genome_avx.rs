@@ -42,7 +42,7 @@ fn avx_forward_backward_match_generic_across_long_deletions() {
                 if a + del >= m { continue; }
                 let pepseq: Vec<u8> = pep[..a].iter().chain(&pep[a + del..]).copied().collect();
                 let seq: Vec<u8> = pepseq.iter().map(|&c| residue_code(c)).collect();
-                let (g, _) = align_both(&p, &seq, &mut Dp::default());
+                let (g, _) = align_both(&p, &seq, &mut Dp::default(), None);
                 let mut dp = AvxDp::default();
                 let f = fwd_bits(&om, &seq, &mut dp);
                 let _ = align(&p, &om, &seq, &mut dp);
@@ -54,4 +54,37 @@ fn avx_forward_backward_match_generic_across_long_deletions() {
         }
     }
     assert!(worst < 0.05, "worst gap {worst:.3} bits at {worst_at}");
+}
+
+#[test]
+fn generic_is_the_same_when_idle_workers_take_blocks() {
+    use crate::genome_splice::{crew::Crew, orf::Aligner};
+    let mut x = 11u64;
+    let mut rnd = move |n: usize| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x >> 11) as usize % n };
+    // widths and lengths about the edges of tiles and blocks, and one table of many of both
+    for (n, (m, l)) in [(1usize, 1usize), (2, 40), (64, 32), (65, 33), (63, 34), (128, 1), (129, 97), (700, 420)].into_iter().enumerate() {
+        let pep: Vec<u8> = (0..m).map(|_| AA[rnd(20)]).collect();
+        let p = Profile::new(&model(&pep, &format!("share{n}")), 1, m);
+        // the model's own sequence with nodes left out, from the first residue on or after others
+        for lead in [0, l / 3] {
+            let mut k = 0;
+            let seq: Vec<u8> = (0..l).map(|i| if i < lead || k >= m { rnd(21) as u8 } else {
+                let r = residue_code(pep[k]);
+                k += if rnd(10) == 0 { 1 + rnd(9) } else { 1 };
+                r
+            }).collect();
+            let (h, tr) = align_both(&p, &seq, &mut Dp::default(), None);
+            for _ in 0..3 {
+                let crew = Crew::new(4);
+                let mut got = None;
+                std::thread::scope(|sc| {
+                    for _ in 0..3 { sc.spawn(|| crew.work(&mut Aligner::default(), |_| ())); }
+                    crew.work(&mut Aligner::default(), |_| got = Some(align_both(&p, &seq, &mut Dp::default(), Some(&crew))));
+                });
+                let (g, tg) = got.unwrap();
+                assert_eq!((h.bits.to_bits(), h.nmatch, h.kf, h.kl, h.rf, h.rl), (g.bits.to_bits(), g.nmatch, g.kf, g.kl, g.rf, g.rl), "m {m} l {l} lead {lead}");
+                assert_eq!(tr, tg, "m {m} l {l} lead {lead}");
+            }
+        }
+    }
 }

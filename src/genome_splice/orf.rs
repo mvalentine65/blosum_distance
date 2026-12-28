@@ -72,11 +72,11 @@ impl Aligner {
             self.avxdp.trim();
             if let Some(r) = r { return r; }
             // rare: a worker does not keep the generic matrices
-            let r = super::align::align_both(p, &seq, &mut self.dp);
+            let r = super::align::align_both(p, &seq, &mut self.dp, self.sw.crew.as_deref());
             self.dp = Dp::default();
             return r;
         }
-        super::align::align_both(p, &seq, &mut self.dp)
+        super::align::align_both(p, &seq, &mut self.dp, self.sw.crew.as_deref())
     }
     /// ln C per residue of `pep` against the current slice (see avx::fwd_lnc).
     pub fn fwd_lnc(&mut self, pep: &[u8]) -> Vec<f64> {
@@ -194,11 +194,11 @@ impl Aligner {
                 let exact = super::avx::fwd_bits_x(om, &seq, 0, None, &[], &mut Vec::new());
                 if (h.bits - exact).abs() <= CHAIN_TOL && (bck - exact).abs() <= CHAIN_TOL { return tr; }
             }
-            let r = super::align::align_both(p, &seq, &mut self.dp);
+            let r = super::align::align_both(p, &seq, &mut self.dp, self.sw.crew.as_deref());
             self.dp = Dp::default();
             return r.1;
         }
-        super::align::align_both(p, &seq, &mut self.dp).1
+        super::align::align_both(p, &seq, &mut self.dp, self.sw.crew.as_deref()).1
     }
 }
 

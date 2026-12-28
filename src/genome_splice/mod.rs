@@ -7,6 +7,7 @@ pub mod arrays;
 pub mod avx;
 pub mod chain;
 mod crew;
+mod grid;
 pub mod gate;
 pub mod gff;
 pub mod hmm;

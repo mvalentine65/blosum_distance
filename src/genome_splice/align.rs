@@ -6,7 +6,10 @@
 //! Scores are computed in f32 log space with an exact log-sum; profile
 //! parameters are rounded to f32 as HMMER stores them.
 
+use super::crew::Crew;
+use super::grid::Grid;
 use super::hmm::{Hmm, DD, DM, II, IM, K, MD, MI, MM};
+use super::pages::Pages;
 
 /// HMMER's default amino acid background (p7_AminoFrequencies).
 pub const BG: [f32; K] = [
@@ -106,9 +109,12 @@ pub struct AlnHit {
 /// Forward plus Backward, the posteriors and the optimal-accuracy fill.
 #[derive(Default)]
 pub struct Dp {
-    fm: Vec<f32>, fi: Vec<f32>, fd: Vec<f32>, fx: Vec<f32>,
+    fm: Pages<f32>, fi: Pages<f32>, fd: Pages<f32>, fx: Vec<f32>,
+    // Backward's row between two blocks
     bm: Vec<f32>, bi: Vec<f32>, bd: Vec<f32>, bx: Vec<f32>,
     px: Vec<f32>, ox: Vec<f32>,
+    /// E per row
+    e: Vec<f32>,
 }
 
 const XN: usize = 0; const XB: usize = 1; const XE: usize = 2; const XC: usize = 3; const XJ: usize = 4;
@@ -116,9 +122,9 @@ const XN: usize = 0; const XB: usize = 1; const XE: usize = 2; const XC: usize =
 fn grow(v: &mut Vec<f32>, n: usize) { if v.len() < n { v.resize(n, 0.0); } }
 
 /// Unilocal Forward/Backward/decoding/optimal-accuracy of `seq` (residue codes):
-/// summary and matched (model node, residue) pairs.
-pub fn align_both(p: &Profile, seq: &[u8], dp: &mut Dp) -> (AlnHit, Vec<(usize, usize)>) {
-    run(p, seq, dp)
+/// summary and matched (model node, residue) pairs. Idle workers of the crew may take part.
+pub fn align_both(p: &Profile, seq: &[u8], dp: &mut Dp, crew: Option<&Crew>) -> (AlnHit, Vec<(usize, usize)>) {
+    run(p, seq, dp, crew)
 }
 
 /// ln(e^a + e^b) in f64; a term 40 nats under the other is below its resolution.
@@ -170,7 +176,7 @@ pub fn fwd_lnc(p: &Profile, seq: &[u8], dp: &mut Dp) -> Vec<f64> {
     let l = seq.len();
     let mut lnc = vec![0.0f64; l + 1];
     if l == 0 { return lnc; }
-    run(p, seq, dp);
+    run(p, seq, dp, None);
     for i in 1..=l { lnc[i] = dp.fx[i * 5 + XC] as f64; }
     lnc
 }
@@ -184,17 +190,38 @@ fn lsum(a: f32, b: f32) -> f32 {
     hi + d.exp().ln_1p()
 }
 
+/// Rows in a block and nodes in a tile of the tables, and the cells worth offering to idle workers.
+const ROWS: usize = 32;
+const NODES: usize = 64;
+const SHARE_CELLS: usize = if cfg!(test) { 1 } else { 60_000 };
+
+/// A table several workers write, each its own tile.
+#[derive(Clone, Copy)]
+struct To(*mut f32);
+unsafe impl Sync for To {}
+impl To {
+    #[inline(always)]
+    unsafe fn get(&self, i: usize) -> f32 { *self.0.add(i) }
+    #[inline(always)]
+    unsafe fn set(&self, i: usize, v: f32) { *self.0.add(i) = v }
+    /// Row i of width w, which no one else may be using.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn row(&self, i: usize, w: usize) -> &mut [f32] { std::slice::from_raw_parts_mut(self.0.add(i * w), w) }
+}
+
 /// Forward and Backward in log space (p7_GForward, p7_GBackward): no scaling,
 /// so no limit on how far apart the paths of a row may score.
-fn run(p: &Profile, seq: &[u8], dp: &mut Dp) -> (AlnHit, Vec<(usize, usize)>) {
+fn run(p: &Profile, seq: &[u8], dp: &mut Dp, crew: Option<&Crew>) -> (AlnHit, Vec<(usize, usize)>) {
     let l = seq.len();
     let m = p.m;
     if l == 0 { return (AlnHit::default(), Vec::new()); }
     let w = m + 1;
     let cells = (l + 1) * w;
-    for v in [&mut dp.fm, &mut dp.fi, &mut dp.fd] { grow(v, cells); }
-    for v in [&mut dp.bm, &mut dp.bi, &mut dp.bd] { grow(v, 2 * w); }
+    let crew = crew.filter(|_| cells >= SHARE_CELLS);
+    for v in [&mut dp.fm, &mut dp.fi, &mut dp.fd] { v.grow(cells, true); }
+    for v in [&mut dp.bm, &mut dp.bi, &mut dp.bd] { grow(v, w); }
     for v in [&mut dp.fx, &mut dp.bx, &mut dp.px, &mut dp.ox] { grow(v, (l + 1) * 5); }
+    grow(&mut dp.e, l + 1);
 
     // length model: unilocal, nj = 0 (J is never entered: E->J is impossible)
     let pmove = 2.0f32 / (l as f32 + 2.0);
@@ -208,127 +235,214 @@ fn run(p: &Profile, seq: &[u8], dp: &mut Dp) -> (AlnHit, Vec<(usize, usize)>) {
     let f = |v: &Vec<f64>| v.iter().map(|&t| t as f32).collect::<Vec<f32>>();
     let (tmm, tim, tdm, tbm) = (f(&p.mm), f(&p.im), f(&p.dm), f(&p.bm));
     let (tmd, tmi, tii, tdd) = (f(&p.md), f(&p.mi), f(&p.ii), f(&p.dd));
+    let tiles = m.div_ceil(NODES);
+    // nodes of tile c, first and last
+    let span = |c: usize| (c * NODES + 1, ((c + 1) * NODES).min(m));
+    // rows of block b in a table of n rows, from 1
+    let rows = |b: usize, n: usize| b * ROWS + 1..=((b + 1) * ROWS).min(n);
 
-    // ---- Forward
+    // ---- Forward. B needs no E (J is never entered), so a row waits only for the one above
     {
         let (fm, fi, fd, fx) = (&mut dp.fm, &mut dp.fi, &mut dp.fd, &mut dp.fx);
         for k in 0..w { fm[k] = LNEG; fi[k] = LNEG; fd[k] = LNEG; }
         fx[x(0, XN)] = 0.0; fx[x(0, XB)] = nmove; fx[x(0, XE)] = LNEG; fx[x(0, XC)] = LNEG; fx[x(0, XJ)] = LNEG;
         for i in 1..=l {
-            let r = seq[i - 1] as usize;
-            let (pr, cr) = ((i - 1) * w, i * w);
-            fm[cr] = LNEG; fi[cr] = LNEG; fd[cr] = LNEG;
-            let bprev = fx[x(i - 1, XB)];
-            let mut e = LNEG;
-            for k in 1..w {
-                let mv = lsum(lsum(fm[pr + k - 1] + tmm[k - 1], fi[pr + k - 1] + tim[k - 1]),
-                              lsum(bprev + tbm[k - 1], fd[pr + k - 1] + tdm[k - 1])) + p.msc[k][r] as f32;
-                let iv = if k < m { lsum(fm[pr + k] + tmi[k], fi[pr + k] + tii[k]) } else { LNEG };
-                let dv = lsum(fm[cr + k - 1] + tmd[k - 1], fd[cr + k - 1] + tdd[k - 1]);
-                fm[cr + k] = mv; fi[cr + k] = iv; fd[cr + k] = dv;
-                e = lsum(lsum(e, mv), dv);
-            }
             let nval = fx[x(i - 1, XN)] + nloop;
-            fx[x(i, XE)] = e; fx[x(i, XC)] = lsum(fx[x(i - 1, XC)] + cloop, e); fx[x(i, XN)] = nval; fx[x(i, XB)] = nval + nmove; fx[x(i, XJ)] = LNEG;
+            fx[x(i, XN)] = nval; fx[x(i, XB)] = nval + nmove;
+        }
+        {
+            let (fm, fi, fd, ee) = (To(fm.as_mut_ptr()), To(fi.as_mut_ptr()), To(fd.as_mut_ptr()), To(dp.e.as_mut_ptr()));
+            let fx = &fx[..];
+            Grid::run(l.div_ceil(ROWS), crew, |b, turn, _| for c in 0..tiles {
+                turn.wait(c);
+                let (k0, k1) = span(c);
+                for i in rows(b, l) {
+                    let r = seq[i - 1] as usize;
+                    let (pr, cr) = ((i - 1) * w, i * w);
+                    let bprev = fx[x(i - 1, XB)];
+                    unsafe {
+                        if c == 0 { fm.set(cr, LNEG); fi.set(cr, LNEG); fd.set(cr, LNEG); ee.set(i, LNEG); }
+                        let mut e = ee.get(i);
+                        let (mut ml, mut dl) = (fm.get(cr + k0 - 1), fd.get(cr + k0 - 1));
+                        let (mut mp, mut ip) = (fm.get(pr + k0 - 1), fi.get(pr + k0 - 1));
+                        for k in k0..=k1 {
+                            let mv = lsum(lsum(mp + tmm[k - 1], ip + tim[k - 1]),
+                                          lsum(bprev + tbm[k - 1], fd.get(pr + k - 1) + tdm[k - 1])) + p.msc[k][r] as f32;
+                            (mp, ip) = (fm.get(pr + k), fi.get(pr + k));
+                            let iv = if k < m { lsum(mp + tmi[k], ip + tii[k]) } else { LNEG };
+                            let dv = lsum(ml + tmd[k - 1], dl + tdd[k - 1]);
+                            fm.set(cr + k, mv); fi.set(cr + k, iv); fd.set(cr + k, dv);
+                            (ml, dl) = (mv, dv);
+                            e = lsum(lsum(e, mv), dv);
+                        }
+                        ee.set(i, e);
+                    }
+                }
+                turn.done(c);
+            });
+        }
+        for i in 1..=l {
+            let e = dp.e[i];
+            fx[x(i, XE)] = e; fx[x(i, XC)] = lsum(fx[x(i - 1, XC)] + cloop, e); fx[x(i, XJ)] = LNEG;
         }
     }
     let total = dp.fx[x(l, XC)] + cmove;
 
-    // ---- Backward, row i in slot i & 1; each finished row is added to Forward's (M and I)
+    // ---- Backward, from the last row up and the last node down; each finished row is added to Forward's (M and I).
+    // A block keeps its rows and the one below it; bm, bi, bd hold the row the next block starts from
     {
         let (fm, fi) = (&mut dp.fm, &mut dp.fi);
         let (bm, bi, bd, bx) = (&mut dp.bm, &mut dp.bi, &mut dp.bd, &mut dp.bx);
-        let lr = (l & 1) * w;
         bx[x(l, XC)] = cmove; bx[x(l, XE)] = cmove; bx[x(l, XB)] = LNEG; bx[x(l, XN)] = LNEG; bx[x(l, XJ)] = LNEG;
-        bm[lr + m] = cmove; bd[lr + m] = cmove; bi[lr + m] = LNEG;
+        bm[m] = cmove; bd[m] = cmove; bi[m] = LNEG;
         for k in (1..m).rev() {
-            bm[lr + k] = lsum(cmove, bd[lr + k + 1] + tmd[k]);
-            bd[lr + k] = lsum(cmove, bd[lr + k + 1] + tdd[k]);
-            bi[lr + k] = LNEG;
+            bm[k] = lsum(cmove, bd[k + 1] + tmd[k]);
+            bd[k] = lsum(cmove, bd[k + 1] + tdd[k]);
+            bi[k] = LNEG;
         }
-        for k in 1..w { fm[l * w + k] += bm[lr + k]; fi[l * w + k] += bi[lr + k]; }
-        for i in (0..l).rev() {
-            let r = seq[i] as usize; // x_{i+1}
-            let (cr, nr) = ((i & 1) * w, ((i + 1) & 1) * w);
-            let mut b = LNEG;
-            for k in 1..w { b = lsum(b, bm[nr + k] + tbm[k - 1] + p.msc[k][r] as f32); }
-            let nval = lsum(bx[x(i + 1, XN)] + nloop, b + nmove);
-            if i == 0 {
-                bx[x(0, XB)] = b;
-                bx[x(0, XN)] = nval;
-                break;
-            }
+        for k in 1..w { fm[l * w + k] += bm[k]; fi[l * w + k] += bi[k]; }
+        for i in (1..l).rev() {
             let e = bx[x(i + 1, XC)] + cloop;
-            bm[cr + m] = e; bd[cr + m] = e; bi[cr + m] = LNEG;
-            for k in (1..m).rev() {
-                let nm = bm[nr + k + 1] + p.msc[k + 1][r] as f32;
-                bm[cr + k] = lsum(lsum(nm + tmm[k], bi[nr + k] + tmi[k]), lsum(e, bd[cr + k + 1] + tmd[k]));
-                bi[cr + k] = lsum(nm + tim[k], bi[nr + k] + tii[k]);
-                bd[cr + k] = lsum(lsum(nm + tdm[k], bd[cr + k + 1] + tdd[k]), e);
-            }
-            for k in 1..w { fm[i * w + k] += bm[cr + k]; fi[i * w + k] += bi[cr + k]; }
-            bx[x(i, XB)] = b; bx[x(i, XC)] = e; bx[x(i, XE)] = e; bx[x(i, XN)] = nval; bx[x(i, XJ)] = LNEG;
+            bx[x(i, XC)] = e; bx[x(i, XE)] = e; bx[x(i, XJ)] = LNEG;
+        }
+        // B of row i, from the row below it
+        let enter = |row: &[f32], r: usize| {
+            let mut b = LNEG;
+            for k in 1..w { b = lsum(b, row[k] + tbm[k - 1] + p.msc[k][r] as f32); }
+            b
+        };
+        {
+            let (fm, fi, bm, bi, bd) = (To(fm.as_mut_ptr()), To(fi.as_mut_ptr()), To(bm.as_mut_ptr()), To(bi.as_mut_ptr()), To(bd.as_mut_ptr()));
+            let (bx, ee) = (&bx[..], To(dp.e.as_mut_ptr()));
+            Grid::run((l - 1).div_ceil(ROWS), crew, |b, turn, own| {
+                grow(own, 3 * (ROWS + 1) * w);
+                let (hm, rest) = own.split_at_mut((ROWS + 1) * w);
+                let (hi, hd) = rest.split_at_mut((ROWS + 1) * w);
+                let n = rows(b, l - 1).count();
+                for c in 0..tiles {
+                    turn.wait(c);
+                    let (k0, k1) = span(tiles - 1 - c);
+                    unsafe { for k in k0..=k1 { hm[k] = bm.get(k); hi[k] = bi.get(k); hd[k] = bd.get(k); } }
+                    for h in 1..=n {
+                        let i = l - b * ROWS - h;
+                        let r = seq[i] as usize; // x_{i+1}
+                        let (cr, nr) = (h * w, (h - 1) * w);
+                        let e = bx[x(i, XE)];
+                        if k1 == m { hm[cr + m] = e; hd[cr + m] = e; hi[cr + m] = LNEG; }
+                        for k in (k0..=k1.min(m - 1)).rev() {
+                            let nm = hm[nr + k + 1] + p.msc[k + 1][r] as f32;
+                            hm[cr + k] = lsum(lsum(nm + tmm[k], hi[nr + k] + tmi[k]), lsum(e, hd[cr + k + 1] + tmd[k]));
+                            hi[cr + k] = lsum(nm + tim[k], hi[nr + k] + tii[k]);
+                            hd[cr + k] = lsum(lsum(nm + tdm[k], hd[cr + k + 1] + tdd[k]), e);
+                        }
+                        unsafe { for k in k0..=k1 { let q = i * w + k; fm.set(q, fm.get(q) + hm[cr + k]); fi.set(q, fi.get(q) + hi[cr + k]); } }
+                    }
+                    unsafe { for k in k0..=k1 { bm.set(k, hm[n * w + k]); bi.set(k, hi[n * w + k]); bd.set(k, hd[n * w + k]); } }
+                    turn.done(c);
+                }
+                for h in 1..=n {
+                    let i = l - b * ROWS - h;
+                    unsafe { ee.set(i, enter(&hm[(h - 1) * w..h * w], seq[i] as usize)); }
+                }
+            });
+        }
+        dp.e[0] = enter(bm, seq[0] as usize);
+        for i in (0..l).rev() {
+            bx[x(i, XB)] = dp.e[i];
+            bx[x(i, XN)] = lsum(bx[x(i + 1, XN)] + nloop, dp.e[i] + nmove);
         }
     }
 
     // ---- Posterior decoding (p7_GDecoding), in place; rows normalised
     {
-        let (fx, bx) = (&dp.fx, &dp.bx);
-        let (pm, pi, px) = (&mut dp.fm, &mut dp.fi, &mut dp.px);
-        for i in 1..=l {
-            let cr = i * w;
-            pm[cr] = 0.0; pi[cr] = 0.0;
+        let (fx, bx) = (&dp.fx[..], &dp.bx[..]);
+        let (pm, pi, px) = (To(dp.fm.as_mut_ptr()), To(dp.fi.as_mut_ptr()), To(dp.px.as_mut_ptr()));
+        Grid::run(l.div_ceil(ROWS), crew, |b, _, _| for i in rows(b, l) {
+            // the row is this worker's alone
+            let (pm, pi, px) = unsafe { (pm.row(i, w), pi.row(i, w), px.row(i, 5)) };
+            pm[0] = 0.0; pi[0] = 0.0;
             let mut denom = 0.0f32;
             for k in 1..w {
-                pm[cr + k] = (pm[cr + k] - total).exp(); denom += pm[cr + k];
-                pi[cr + k] = if k < m { (pi[cr + k] - total).exp() } else { 0.0 }; denom += pi[cr + k];
+                pm[k] = (pm[k] - total).exp(); denom += pm[k];
+                pi[k] = if k < m { (pi[k] - total).exp() } else { 0.0 }; denom += pi[k];
             }
-            px[x(i, XN)] = (fx[x(i - 1, XN)] + bx[x(i, XN)] + nloop - total).exp();
-            px[x(i, XJ)] = 0.0;
-            px[x(i, XC)] = (fx[x(i - 1, XC)] + bx[x(i, XC)] + cloop - total).exp();
-            denom += px[x(i, XN)] + px[x(i, XC)];
+            px[XN] = (fx[x(i - 1, XN)] + bx[x(i, XN)] + nloop - total).exp();
+            px[XJ] = 0.0;
+            px[XC] = (fx[x(i - 1, XC)] + bx[x(i, XC)] + cloop - total).exp();
+            denom += px[XN] + px[XC];
             let d = 1.0 / denom;
-            for k in 1..w { pm[cr + k] *= d; pi[cr + k] *= d; }
-            px[x(i, XN)] *= d; px[x(i, XC)] *= d;
-        }
+            for k in 1..w { pm[k] *= d; pi[k] *= d; }
+            px[XN] *= d; px[XC] *= d;
+        });
     }
 
     // ---- Optimal accuracy fill (p7_GOptimalAccuracy), in place
     let td = |v: f64| if v == NEG { FLT_MIN } else { 1.0 };
-    let px = &dp.px;
-    let (om, oi, od, ox) = (&mut dp.fm, &mut dp.fi, &mut dp.fd, &mut dp.ox);
-    for k in 0..w { om[k] = LNEG; oi[k] = LNEG; od[k] = LNEG; }
-    ox[x(0, XN)] = 0.0; ox[x(0, XB)] = 0.0; ox[x(0, XE)] = LNEG; ox[x(0, XC)] = LNEG; ox[x(0, XJ)] = LNEG;
     let (t_jl, t_el) = (td(nloop as f64), FLT_MIN); // J loop finite; E->J impossible
     let (t_cl, t_em) = (td(cloop as f64), 1.0);
     let (t_nl, t_nm, t_jm) = (td(nloop as f64), td(nmove as f64), td(nmove as f64));
-    for i in 1..=l {
-        let (pr, cr) = ((i - 1) * w, i * w);
-        om[cr] = LNEG; oi[cr] = LNEG; od[cr] = LNEG;
-        let mut e = LNEG;
-        for k in 1..m {
-            let (pp, ppi) = (om[cr + k], oi[cr + k]);
-            let v = f32::max(
-                f32::max(td(p.mm[k - 1]) * (om[pr + k - 1] + pp), td(p.im[k - 1]) * (oi[pr + k - 1] + pp)),
-                f32::max(td(p.dm[k - 1]) * (od[pr + k - 1] + pp), td(p.bm[k - 1]) * (ox[x(i - 1, XB)] + pp)));
-            om[cr + k] = v;
-            e = f32::max(e, v);
-            oi[cr + k] = f32::max(td(p.mi[k]) * (om[pr + k] + ppi), td(p.ii[k]) * (oi[pr + k] + ppi));
-            od[cr + k] = f32::max(td(p.md[k - 1]) * om[cr + k - 1], td(p.dd[k - 1]) * od[cr + k - 1]);
+    {
+        let px = &dp.px;
+        let (om, oi, od, ox) = (&mut dp.fm, &mut dp.fi, &mut dp.fd, &mut dp.ox);
+        for k in 0..w { om[k] = LNEG; oi[k] = LNEG; od[k] = LNEG; }
+        ox[x(0, XN)] = 0.0; ox[x(0, XB)] = 0.0; ox[x(0, XE)] = LNEG; ox[x(0, XC)] = LNEG; ox[x(0, XJ)] = LNEG;
+        for i in 1..=l {
+            ox[x(i, XN)] = t_nl * (ox[x(i - 1, XN)] + px[x(i, XN)]);
+            ox[x(i, XB)] = t_nm * ox[x(i, XN)];
         }
-        let pp = om[cr + m];
-        om[cr + m] = f32::max(
-            f32::max(td(p.mm[m - 1]) * (om[pr + m - 1] + pp), td(p.im[m - 1]) * (oi[pr + m - 1] + pp)),
-            f32::max(td(p.dm[m - 1]) * (od[pr + m - 1] + pp), td(p.bm[m - 1]) * (ox[x(i - 1, XB)] + pp)));
-        oi[cr + m] = LNEG;
-        od[cr + m] = f32::max(td(p.md[m - 1]) * om[cr + m - 1], td(p.dd[m - 1]) * od[cr + m - 1]);
-        e = f32::max(e, f32::max(om[cr + m], od[cr + m]));
-        ox[x(i, XE)] = e;
-        ox[x(i, XJ)] = f32::max(t_jl * (ox[x(i - 1, XJ)] + px[x(i, XJ)]), t_el * e);
-        ox[x(i, XC)] = f32::max(t_cl * (ox[x(i - 1, XC)] + px[x(i, XC)]), t_em * e);
-        ox[x(i, XN)] = t_nl * (ox[x(i - 1, XN)] + px[x(i, XN)]);
-        ox[x(i, XB)] = f32::max(t_nm * ox[x(i, XN)], t_jm * ox[x(i, XJ)]);
+        // the row's states after E: J and B from it, B only above N
+        let close = |ox: &mut [f32], i: usize, e: f32| {
+            ox[x(i, XE)] = e;
+            ox[x(i, XJ)] = f32::max(t_jl * (ox[x(i - 1, XJ)] + px[x(i, XJ)]), t_el * e);
+            ox[x(i, XC)] = f32::max(t_cl * (ox[x(i - 1, XC)] + px[x(i, XC)]), t_em * e);
+            ox[x(i, XB)] = f32::max(t_nm * ox[x(i, XN)], t_jm * ox[x(i, XJ)]);
+        };
+        // J stays under t_el times the most E can be; where N is above that in every row, B is N's and no row waits for
+        // the end of the one above
+        let most = t_el * (2 * l + 2) as f32;
+        let free = (1..=l).all(|i| ox[x(i, XN)] > most);
+        let (om, oi, od, ee) = (To(om.as_mut_ptr()), To(oi.as_mut_ptr()), To(od.as_mut_ptr()), To(dp.e.as_mut_ptr()));
+        let tile = |i: usize, k0: usize, k1: usize, bprev: f32| unsafe {
+            let (pr, cr) = ((i - 1) * w, i * w);
+            if k0 == 1 { om.set(cr, LNEG); oi.set(cr, LNEG); od.set(cr, LNEG); ee.set(i, LNEG); }
+            let mut e = ee.get(i);
+            for k in k0..=k1.min(m - 1) {
+                let (pp, ppi) = (om.get(cr + k), oi.get(cr + k));
+                let v = f32::max(
+                    f32::max(td(p.mm[k - 1]) * (om.get(pr + k - 1) + pp), td(p.im[k - 1]) * (oi.get(pr + k - 1) + pp)),
+                    f32::max(td(p.dm[k - 1]) * (od.get(pr + k - 1) + pp), td(p.bm[k - 1]) * (bprev + pp)));
+                om.set(cr + k, v);
+                e = f32::max(e, v);
+                oi.set(cr + k, f32::max(td(p.mi[k]) * (om.get(pr + k) + ppi), td(p.ii[k]) * (oi.get(pr + k) + ppi)));
+                od.set(cr + k, f32::max(td(p.md[k - 1]) * om.get(cr + k - 1), td(p.dd[k - 1]) * od.get(cr + k - 1)));
+            }
+            if k1 == m {
+                let pp = om.get(cr + m);
+                om.set(cr + m, f32::max(
+                    f32::max(td(p.mm[m - 1]) * (om.get(pr + m - 1) + pp), td(p.im[m - 1]) * (oi.get(pr + m - 1) + pp)),
+                    f32::max(td(p.dm[m - 1]) * (od.get(pr + m - 1) + pp), td(p.bm[m - 1]) * (bprev + pp))));
+                oi.set(cr + m, LNEG);
+                od.set(cr + m, f32::max(td(p.md[m - 1]) * om.get(cr + m - 1), td(p.dd[m - 1]) * od.get(cr + m - 1)));
+                e = f32::max(e, f32::max(om.get(cr + m), od.get(cr + m)));
+            }
+            ee.set(i, e);
+        };
+        if free {
+            {
+                let ox = &ox[..];
+                Grid::run(l.div_ceil(ROWS), crew, |b, turn, _| for c in 0..tiles {
+                    turn.wait(c);
+                    let (k0, k1) = span(c);
+                    for i in rows(b, l) { tile(i, k0, k1, ox[x(i - 1, XB)]); }
+                    turn.done(c);
+                });
+            }
+            for i in 1..=l { close(ox, i, unsafe { ee.get(i) }); }
+        } else {
+            for i in 1..=l { tile(i, 1, m, ox[x(i - 1, XB)]); close(ox, i, unsafe { ee.get(i) }); }
+        }
     }
+    let (om, oi, od, ox, px) = (&dp.fm, &dp.fi, &dp.fd, &dp.ox, &dp.px);
 
     // ---- Traceback (p7_GOATrace): collect match states
     #[derive(Clone, Copy, PartialEq)]

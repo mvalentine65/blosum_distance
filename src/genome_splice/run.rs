@@ -15,7 +15,7 @@ use super::pseudo::Pseudo;
 use super::refine::{junction_sites, start_upstream, JxSites, Refine};
 use super::gate::{keep_against_reversal, keep_at_frameshift, keep_run_piece, lead_start_reach, past_stop, pays_intron, real_stop};
 use super::gff::write_gff;
-use super::score::{score_chain, ExonScore};
+use super::score::{score_chain, score_chains, ExonScore};
 use super::splice::{intron_charge, Params, DIS_FS, DIS_STOP, MIN_INTRON};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -1705,15 +1705,16 @@ pub fn run(models_path: &str, chains_path: &str, genome_src: GenomeSrc, prefix: 
         // drop internal recovered exons that fit their chain, at refined
         // boundaries, no better than reversed; then refine the new junctions
         let (rf0, _) = refine_all(&models, &mid, o, &cs, &genome, true, false, &mut cache, None, None);
-        let gated = par_map(cs.len(), o.threads, |_| 0, |i, al| {
+        let test = |i: usize, j: usize| {
             let c = &cs[i];
-            let n = c.ex.len();
-            let test = |j: usize| j > 0 && j + 1 < n && c.ex[j].src != SRC_INPUT && c.ex[j].src != SRC_CUT && !rescued.contains(&(c.gene.clone(), c.ex[j].start, c.ex[j].end));
-            if !(0..n).any(test) { return Vec::new(); }
-            let (Some(&hid), Some(sc)) = (mid.get(&c.model), genome.get(&c.scaffold)) else { return Vec::new() };
-            let spans: Vec<(i64, i64)> = (0..n).map(|j| rf0.span(c, i, j)).collect();
-            score_chain(al, hid, &models[hid], o.prm.code, c, &spans, sc, false, false, test)
-        });
+            j > 0 && j + 1 < c.ex.len() && c.ex[j].src != SRC_INPUT && c.ex[j].src != SRC_CUT && !rescued.contains(&(c.gene.clone(), c.ex[j].start, c.ex[j].end))
+        };
+        let gated = score_chains(cs.len(), o.threads, o.prm.code, false, false, &models, |_| 0, |i| {
+            let c = &cs[i];
+            if !(0..c.ex.len()).any(|j| test(i, j)) { return None; }
+            let (&hid, sc) = (mid.get(&c.model)?, genome.get(&c.scaffold)?);
+            Some((hid, c, (0..c.ex.len()).map(|j| rf0.span(c, i, j)).collect(), sc))
+        }, test);
         let d = out.buf("dropped");
         for (c, v) in cs.iter_mut().zip(&gated) {
             if v.is_empty() { continue; }
@@ -1867,16 +1868,14 @@ pub fn run(models_path: &str, chains_path: &str, genome_src: GenomeSrc, prefix: 
     lap("joins");
     let mut es: Option<Vec<Vec<ExonScore>>> = do_score.then(|| {
         let rf = if do_refine { rf.as_ref() } else { None };
-        par_map(cs.len(), o.threads, |_| 0, |i, al| {
+        score_chains(cs.len(), o.threads, o.prm.code, true, o.score_full, &models, |i| cs[i].ex.len(), |i| {
             let c = &cs[i];
-            let spans: Vec<(i64, i64)> = (0..c.ex.len())
+            let (&hid, sc) = (mid.get(&c.model)?, genome.get(&c.scaffold)?);
+            let spans = (0..c.ex.len())
                 .map(|j| match rf { Some(r) => r.span(c, i, j), None => (c.ex[j].start, c.ex[j].end) })
                 .collect();
-            match (mid.get(&c.model), genome.get(&c.scaffold)) {
-                (Some(&hid), Some(sc)) if !c.ex.is_empty() => score_chain(al, hid, &models[hid], o.prm.code, c, &spans, sc, true, o.score_full, |_| o.score_full),
-                _ => vec![ExonScore::default(); c.ex.len()],
-            }
-        })
+            (!c.ex.is_empty()).then_some((hid, c, spans, sc))
+        }, |_, _| o.score_full)
     });
     lap("score");
     // alternatives judged on their refined exons: failing chains go before anything is written

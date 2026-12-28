@@ -69,20 +69,84 @@ const UP_OPEN: u8 = 8;
 /// A local alignment: the residue of the reference each residue of p pairs with, identity over the pairs, their number.
 type Local = (Vec<Option<usize>>, f64, usize);
 
-/// Best local alignment of p with each of up to LANES references.
-fn local_lanes(p: &[u8], qs: &[&[u8]]) -> Vec<Local> {
-    #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2") {
-        #[target_feature(enable = "avx2")]
-        unsafe fn wide(p: &[u8], qs: &[&[u8]]) -> Vec<Local> { local_body(p, qs) }
-        // SAFETY: the processor has AVX2
-        return unsafe { wide(p, qs) };
-    }
-    local_body(p, qs)
-}
+/// Per reference, the best score so far and the cell (row, column, from 1) it is in.
+struct Tops { score: Lane, row: Lane, col: Lane }
+
+/// One residue of p (row i, from 1) against every column: h and f hold the row before, from column 1, and take this one.
+type Row = unsafe fn(i: i16, sc: &[Lane], tb: &mut [[u8; LANES]], h: &mut [Lane], f: &mut [Lane], top: &mut Tops);
 
 #[inline(always)]
-fn local_body(p: &[u8], qs: &[&[u8]]) -> Vec<Local> {
+fn zipped<'a>(sc: &'a [Lane], tb: &'a mut [[u8; LANES]], h: &'a mut [Lane], f: &'a mut [Lane]) -> impl Iterator<Item = (((&'a Lane, &'a mut [u8; LANES]), &'a mut Lane), &'a mut Lane)> {
+    sc.iter().zip(tb).zip(h).zip(f)
+}
+
+fn row_any(i: i16, sc: &[Lane], tb: &mut [[u8; LANES]], h: &mut [Lane], f: &mut [Lane], top: &mut Tops) {
+    let (go, ge) = ((GO + GE) as i16, GE as i16);
+    let (mut diag, mut left, mut e) = ([0i16; LANES], [0i16; LANES], [LOW; LANES]);
+    for (y, (((sc, tr), hc), fc)) in zipped(sc, tb, h, f).enumerate() {
+        for l in 0..LANES {
+            let (eo, uo) = (left[l] - go, hc[l] - go);
+            let ev = (e[l] - ge).max(eo);
+            let fv = (fc[l] - ge).max(uo);
+            let d = diag[l] + sc[l];
+            let v = d.max(ev).max(fv).max(0);
+            let from = if v == 0 { 0 } else if v == d { DIAG } else if v == ev { LEFT } else { UP };
+            tr[l] = from | if ev == eo { LEFT_OPEN } else { 0 } | if fv == uo { UP_OPEN } else { 0 };
+            (diag[l], hc[l], left[l], e[l], fc[l]) = (hc[l], v, v, ev, fv);
+            if v > top.score[l] { (top.score[l], top.row[l], top.col[l]) = (v, i, y as i16 + 1); }
+        }
+    }
+}
+
+/// `row_any`, a vector per column. Written out: the compiler does not always make vectors of the loop over the lanes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn row_avx2(i: i16, sc: &[Lane], tb: &mut [[u8; LANES]], h: &mut [Lane], f: &mut [Lane], top: &mut Tops) {
+    use std::arch::x86_64::*;
+    let load = |x: &Lane| _mm256_loadu_si256(x.as_ptr().cast());
+    let store = |x: &mut Lane, v: __m256i| _mm256_storeu_si256(x.as_mut_ptr().cast(), v);
+    let set = |x: i16| _mm256_set1_epi16(x);
+    let (go, ge, zero) = (set((GO + GE) as i16), set(GE as i16), _mm256_setzero_si256());
+    let (from_diag, from_left, from_up) = (set(DIAG as i16), set(LEFT as i16), set(UP as i16));
+    let (left_open, up_open) = (set(LEFT_OPEN as i16), set(UP_OPEN as i16));
+    let (mut diag, mut left, mut e) = (zero, zero, set(LOW));
+    let (mut best, mut row, mut col, here) = (load(&top.score), load(&top.row), load(&top.col), set(i));
+    for (y, (((sc, tr), hc), fc)) in zipped(sc, tb, h, f).enumerate() {
+        let above = load(hc);
+        let (eo, uo) = (_mm256_sub_epi16(left, go), _mm256_sub_epi16(above, go));
+        let ev = _mm256_max_epi16(_mm256_sub_epi16(e, ge), eo);
+        let fv = _mm256_max_epi16(_mm256_sub_epi16(load(fc), ge), uo);
+        let d = _mm256_add_epi16(diag, load(sc));
+        let v = _mm256_max_epi16(_mm256_max_epi16(d, ev), _mm256_max_epi16(fv, zero));
+        let from = _mm256_blendv_epi8(from_up, from_left, _mm256_cmpeq_epi16(v, ev));
+        let from = _mm256_blendv_epi8(from, from_diag, _mm256_cmpeq_epi16(v, d));
+        let from = _mm256_andnot_si256(_mm256_cmpeq_epi16(v, zero), from);
+        let opens = _mm256_or_si256(_mm256_and_si256(_mm256_cmpeq_epi16(ev, eo), left_open), _mm256_and_si256(_mm256_cmpeq_epi16(fv, uo), up_open));
+        // to bytes: each half packs on its own, so their first quarters are brought together
+        let bytes = _mm256_permute4x64_epi64::<0b1000>(_mm256_packus_epi16(_mm256_or_si256(from, opens), zero));
+        _mm_storeu_si128(tr.as_mut_ptr().cast(), _mm256_castsi256_si128(bytes));
+        store(hc, v);
+        store(fc, fv);
+        (diag, left, e) = (above, v, ev);
+        let up = _mm256_cmpgt_epi16(v, best);
+        best = _mm256_blendv_epi8(best, v, up);
+        row = _mm256_blendv_epi8(row, here, up);
+        col = _mm256_blendv_epi8(col, set(y as i16 + 1), up);
+    }
+    store(&mut top.score, best);
+    store(&mut top.row, row);
+    store(&mut top.col, col);
+}
+
+/// The fastest `Row` this processor runs.
+fn row_fn() -> Row {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") { return row_avx2; }
+    row_any
+}
+
+/// Best local alignment of p with each of up to LANES references.
+fn local_lanes(p: &[u8], qs: &[&[u8]], fill: Row) -> Vec<Local> {
     let n = qs.iter().map(|q| q.len()).max().unwrap_or(0);
     // each kind of residue in p against every column
     let mut slot = [usize::MAX; 256];
@@ -92,38 +156,18 @@ fn local_body(p: &[u8], qs: &[&[u8]]) -> Vec<Local> {
         slot[a as usize] = prof.len();
         for y in 0..n { prof.push(std::array::from_fn(|l| qs.get(l).and_then(|q| q.get(y)).map_or(PAD, |&b| sub(a, b) as i16))); }
     }
-    let (go, ge) = ((GO + GE) as i16, GE as i16);
-    let mut h = vec![[0i16; LANES]; n + 1];
-    let mut f = vec![[LOW; LANES]; n + 1];
+    let mut h = vec![[0i16; LANES]; n];
+    let mut f = vec![[LOW; LANES]; n];
     let mut tb = vec![[0u8; LANES]; p.len() * n];
-    let (mut top, mut ti, mut tj) = ([0i16; LANES], [0i16; LANES], [0i16; LANES]);
+    let mut top = Tops { score: [0; LANES], row: [0; LANES], col: [0; LANES] };
     for (i, &a) in p.iter().enumerate() {
-        let row = &prof[slot[a as usize]..slot[a as usize] + n];
-        let (mut diag, mut left, mut e) = ([0i16; LANES], [0i16; LANES], [LOW; LANES]);
-        for (y, ((sc, tr), (hc, fc))) in row.iter().zip(&mut tb[i * n..(i + 1) * n]).zip(h[1..].iter_mut().zip(&mut f[1..])).enumerate() {
-            for l in 0..LANES {
-                let (eo, uo) = (left[l] - go, hc[l] - go);
-                let ev = (e[l] - ge).max(eo);
-                let fv = (fc[l] - ge).max(uo);
-                let d = diag[l] + sc[l];
-                let v = d.max(ev).max(fv).max(0);
-                let from = if v == 0 { 0 } else if v == d { DIAG } else if v == ev { LEFT } else { UP };
-                tr[l] = from | if ev == eo { LEFT_OPEN } else { 0 } | if fv == uo { UP_OPEN } else { 0 };
-                diag[l] = hc[l];
-                hc[l] = v;
-                left[l] = v;
-                e[l] = ev;
-                fc[l] = fv;
-                let up = v > top[l];
-                top[l] = if up { v } else { top[l] };
-                ti[l] = if up { i as i16 + 1 } else { ti[l] };
-                tj[l] = if up { y as i16 + 1 } else { tj[l] };
-            }
-        }
+        let sc = &prof[slot[a as usize]..slot[a as usize] + n];
+        // SAFETY: row_fn gives the AVX2 row only where the processor has it
+        unsafe { fill(i as i16 + 1, sc, &mut tb[i * n..(i + 1) * n], &mut h, &mut f, &mut top); }
     }
     qs.iter().enumerate().map(|(l, q)| {
         let mut map = vec![None; p.len()];
-        let (mut i, mut j, mut st, mut same, mut pairs) = (ti[l] as usize, tj[l] as usize, 0u8, 0usize, 0usize);
+        let (mut i, mut j, mut st, mut same, mut pairs) = (top.row[l] as usize, top.col[l] as usize, 0u8, 0usize, 0usize);
         while i > 0 && j > 0 {
             let t = tb[(i - 1) * n + j - 1][l];
             match st {
@@ -154,7 +198,7 @@ fn locals(p: &[u8], qs: &[&[u8]]) -> Vec<Local> {
     let mut out: Vec<Local> = vec![(Vec::new(), 0.0, 0); qs.len()];
     for c in order.chunks(LANES) {
         let batch: Vec<&[u8]> = c.iter().map(|&i| qs[i]).collect();
-        for (&i, r) in c.iter().zip(local_lanes(p, &batch)) { out[i] = r; }
+        for (&i, r) in c.iter().zip(local_lanes(p, &batch, row_fn())) { out[i] = r; }
     }
     out
 }

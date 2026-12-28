@@ -13,7 +13,9 @@
 use super::chain::Chain;
 use super::hmm::Hmm;
 use super::orf::{translate_frame, Aligner};
+use super::run::par_map;
 use super::sites::{revcomp, Code};
+use std::collections::HashMap;
 
 #[derive(Clone, Debug)]
 pub struct ExonScore {
@@ -30,12 +32,59 @@ impl Default for ExonScore {
     fn default() -> Self { ExonScore { frame: -1, aa: 0, bits: f64::NAN, rev: f64::NAN, nodes: Vec::new(), stops: Vec::new() } }
 }
 
+/// A chain's peptide and all else its scores depend on: chains that read the same share them.
+#[derive(PartialEq, Eq, Hash)]
+struct Laid {
+    hmm_id: usize,
+    pep: Vec<u8>,
+    /// model nodes the chain covers
+    slice: (i64, i64),
+    /// each exon's residues in pep, and its nodes
+    res: Vec<(usize, usize)>,
+    nodes: Vec<(i64, i64)>,
+    /// exons to score reversed
+    tested: Vec<usize>,
+}
+
+/// rev, bits and nodes of each exon of a `Laid`
+type Scores = Vec<(f64, f64, Vec<u32>)>;
+
+/// One chain to score: model id, the chain, its exons' spans and its scaffold.
+pub type ScoreJob<'a> = (usize, &'a Chain, Vec<(i64, i64)>, &'a [u8]);
+
+/// `score_chain` for n chains (None: default scores, one per `exons(i)`), each distinct peptide aligned once.
+#[allow(clippy::too_many_arguments)]
+pub fn score_chains<'a>(n: usize, threads: usize, code: Code, nodes: bool, bits: bool, models: &[Hmm], exons: impl Fn(usize) -> usize + Sync,
+                        job: impl Fn(usize) -> Option<ScoreJob<'a>> + Sync, want_rev: impl Fn(usize, usize) -> bool + Sync) -> Vec<Vec<ExonScore>> {
+    let laid = par_map(n, threads, |_| 0, |i, al| job(i).map(|(id, c, spans, sc)| lay_out(al, id, &models[id], code, c, &spans, sc, |j| want_rev(i, j))));
+    let (mut slot, mut distinct): (HashMap<&Laid, usize>, Vec<&Laid>) = (HashMap::new(), Vec::new());
+    let of: Vec<usize> = laid.iter().map(|x| x.as_ref().map_or(0, |(l, _)| *slot.entry(l).or_insert_with(|| { distinct.push(l); distinct.len() - 1 }))).collect();
+    let scores = par_map(distinct.len(), threads, |_| 0, |k, al| score_laid(al, &models[distinct[k].hmm_id], distinct[k], nodes, bits));
+    laid.iter().zip(of).enumerate().map(|(i, (x, k))| match x {
+        Some((_, out)) => with_scores(out.clone(), scores[k].clone()),
+        None => vec![ExonScore::default(); exons(i)],
+    }).collect()
+}
+
+fn with_scores(mut out: Vec<ExonScore>, scores: Scores) -> Vec<ExonScore> {
+    for (x, (rev, bits, nodes)) in out.iter_mut().zip(scores) { (x.rev, x.bits, x.nodes) = (rev, bits, nodes); }
+    out
+}
+
 /// spans: (start, end) of each exon, genomic, in chain order. rev is computed
 /// for exons where `want_rev` holds; residue nodes when `nodes` is set; bits
 /// for all when `bits` is set. Frames are always found.
 #[allow(clippy::too_many_arguments)]
 pub fn score_chain(al: &mut Aligner, hmm_id: usize, hmm: &Hmm, code: Code, c: &Chain, spans: &[(i64, i64)], sc: &[u8],
                    nodes: bool, bits: bool, want_rev: impl Fn(usize) -> bool) -> Vec<ExonScore> {
+    let (l, out) = lay_out(al, hmm_id, hmm, code, c, spans, sc, want_rev);
+    with_scores(out, score_laid(al, hmm, &l, nodes, bits))
+}
+
+/// The chain's peptide, and each exon's frame, length and stops.
+#[allow(clippy::too_many_arguments)]
+fn lay_out(al: &mut Aligner, hmm_id: usize, hmm: &Hmm, code: Code, c: &Chain, spans: &[(i64, i64)], sc: &[u8],
+           want_rev: impl Fn(usize) -> bool) -> (Laid, Vec<ExonScore>) {
     let m = hmm.m as i64;
     let mut out = vec![ExonScore::default(); c.ex.len()];
     let mut pep: Vec<u8> = Vec::new();
@@ -84,42 +133,48 @@ pub fn score_chain(al: &mut Aligner, hmm_id: usize, hmm: &Hmm, code: Code, c: &C
         res.push((lo, pep.len()));
         out[j].aa = pep.len() - lo;
     }
-    let n = pep.len();
+    let tested = (0..res.len()).filter(|&j| res[j].1 > res[j].0 && want_rev(j)).collect();
+    let nodes = c.ex.iter().map(|e| (e.k1.clamp(1, m), e.k2.clamp(1, m))).collect();
+    (Laid { hmm_id, pep, slice: (a, b), res, nodes, tested }, out)
+}
+
+fn score_laid(al: &mut Aligner, hmm: &Hmm, l: &Laid, nodes: bool, bits: bool) -> Scores {
+    let Laid { hmm_id, pep, slice: (a, b), res, nodes: ks, tested } = l;
+    let (hmm_id, m, n) = (*hmm_id, hmm.m as i64, pep.len());
+    let mut out: Scores = vec![(f64::NAN, f64::NAN, Vec::new()); res.len()];
     if n == 0 { return out; }
-    al.set(hmm_id, hmm, a as usize, b as usize);
-    let tested: Vec<usize> = (0..res.len()).filter(|&j| res[j].1 > res[j].0 && want_rev(j)).collect();
+    al.set(hmm_id, hmm, *a as usize, *b as usize);
     if !tested.is_empty() {
         // the chain with an exon reversed resumes from the row saved before that exon
         let marks: Vec<usize> = tested.iter().map(|&j| res[j].0).collect();
-        let (full, rows) = al.fwd_bits_chain(&pep, &marks);
+        let (full, rows) = al.fwd_bits_chain(pep, &marks);
         for (t, &j) in tested.iter().enumerate() {
             let (lo, hi) = res[j];
             let mut r = pep.clone();
             r[lo..hi].reverse();
-            out[j].rev = full as f64 - al.fwd_bits_chain_from(&r, rows.get(t), lo) as f64;
+            out[j].0 = full as f64 - al.fwd_bits_chain_from(&r, rows.get(t), lo) as f64;
         }
     }
     if !nodes && !bits { return out; }
-    for (j, &(lo, hi)) in res.iter().enumerate() { out[j].nodes = vec![0; hi - lo]; }
-    for (node, i) in al.chain_trace(&pep) {
+    for (j, &(lo, hi)) in res.iter().enumerate() { out[j].2 = vec![0; hi - lo]; }
+    for (node, i) in al.chain_trace(pep) {
         if i == 0 || i > n { continue; }
-        if let Some(j) = res.iter().position(|&(lo, hi)| i > lo && i <= hi) { out[j].nodes[i - 1 - res[j].0] = node as u32; }
+        if let Some(j) = res.iter().position(|&(lo, hi)| i > lo && i <= hi) { out[j].2[i - 1 - res[j].0] = node as u32; }
     }
-    for (j, e) in c.ex.iter().enumerate() {
+    for (j, &(k1, k2)) in ks.iter().enumerate() {
         let (lo, hi) = res[j];
-        let got = out[j].nodes.iter().filter(|&&k| k > 0).count();
+        let got = out[j].2.iter().filter(|&&k| k > 0).count();
         if hi == lo || got == hi - lo { continue; }
-        let (k1, k2) = (e.k1.clamp(1, m), e.k2.clamp(1, m));
         al.set(hmm_id, hmm, (k1 - 5).max(1) as usize, (k2 + 5).min(m) as usize);
         let mut own = vec![0u32; hi - lo];
         for (node, i) in al.one_trace(&pep[lo..hi]) {
             if i >= 1 && i <= hi - lo { own[i - 1] = node as u32; }
         }
-        if own.iter().filter(|&&k| k > 0).count() > got { out[j].nodes = own; }
+        if own.iter().filter(|&&k| k > 0).count() > got { out[j].2 = own; }
     }
-    al.set(hmm_id, hmm, a as usize, b as usize);
+    al.set(hmm_id, hmm, *a as usize, *b as usize);
     if !bits { return out; }
-    let lnc = al.fwd_lnc(&pep);
+    let lnc = al.fwd_lnc(pep);
     let ln2 = std::f64::consts::LN_2;
     for (j, &(lo, hi)) in res.iter().enumerate() {
         let len = hi - lo;
@@ -130,7 +185,11 @@ pub fn score_chain(al: &mut Aligner, hmm_id: usize, hmm: &Hmm, code: Code, c: &C
         s += 2.0 * (2.0 / (len as f64 + 2.0)).ln();
         let p1 = len as f64 / (len as f64 + 1.0);
         let nullsc = len as f64 * p1.ln() + (1.0 - p1).ln();
-        out[j].bits = (s - nullsc) / ln2;
+        out[j].1 = (s - nullsc) / ln2;
     }
     out
 }
+
+#[cfg(test)]
+#[path = "../tests/genome_score.rs"]
+mod tests;

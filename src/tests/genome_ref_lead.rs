@@ -136,6 +136,6 @@ fn test_side_by_side_alignment_matches_the_plain_one() {
         let r: Vec<&[u8]> = qs.iter().map(|q| q.as_slice()).collect();
         for (k, got) in locals(&p, &r).into_iter().enumerate() { assert_eq!(got, local(&p, r[k]), "round {round} reference {k}"); }
         let batch = &r[..r.len().min(LANES)];
-        for (k, got) in local_body(&p, batch).into_iter().enumerate() { assert_eq!(got, local(&p, r[k]), "without AVX2, round {round}"); }
+        for (k, got) in local_lanes(&p, batch, row_any).into_iter().enumerate() { assert_eq!(got, local(&p, r[k]), "without AVX2, round {round}"); }
     }
 }

@@ -132,6 +132,13 @@ pub struct Opts {
     /// a banded junction whose path runs through an exon in the band (an exon the chain does not hold) is also
     /// aligned whole again (use with a refine_band_tol above 3, so that end moves within the tolerance no longer trigger it)
     pub refine_band_inner: bool,
+    /// refine: a junction with model nodes missing, whose intron of at least refine_ends_min nt holds other modules, is
+    /// aligned at the intron's ends (refine_band nt each) first, and kept so when no more than this many nodes stay
+    /// unmatched (refine_ends_cut); -1: always whole
+    pub refine_ends: i64,
+    pub refine_ends_min: i64,
+    /// ... and fewer than this many were missing between the exons
+    pub refine_ends_miss: i64,
     /// refine's whole-intron junctions (model nodes missing between the exons) in introns of at least this
     /// many nt: the intron's stop-to-stop reading frames are scored against the missing nodes first, and each stretch with no
     /// piece scoring refine_seed_bits (refine_band nt kept at each end, refine_seed_pad nt around each piece) is aligned as intron only;
@@ -172,7 +179,7 @@ impl Default for Opts {
             orf: OrfOpts { margin: 5, min_aa: 10, thr: 1.0, near: 100, revthr: 3.0, minm: 12, all: false, decoy: false, overlap: 0, anchored: false, rank: false, runs: true },
             chain: ChainOpts { min_gap: 10, max_gap: 1000, max_end: 250, flank: 15000, share: true, siblings: true, own: true },
             prm: Params::default(),
-            fill_margin: -6.3, min_seg: 30, short_frame_seg: 24, keep: 30, min_strict: 2, splice: true, min_rev: 0.0, orf_fs_bits: 7.0, ends: true, score_full: false, stop_sites: true, stop_margin: f64::INFINITY, join: true, flank_rounds: 3, module: true, alt_size: 0.75, alt_nodes_large: 0.75, alt_refined: true, alt_score_ratio: 0.15, alt_min_exon_bits: 10.0, sibfill: true, refine_stop: -4.0, refine_fs: f64::NAN, split_fs: true, lead: true, cache: true, refine_band: 1000, refine_band_tol: 60, end_gap: true, tail_search: true, tail_cover: 0.8, tail_own_only: true, refine_band_inner: true, refine_seed: 5000, refine_seed_bits: 3.0, refine_seed_pad: 300, fill_seed: 20000, fill_seed_bits: 3.0, frame_rescue: true, rescue_min_nt: 30, rescue_hmm: true, rescue_hmm_margin: 4.0, rescue_path_min_nt: 12, rescue_fill: true,
+            fill_margin: -6.3, min_seg: 30, short_frame_seg: 24, keep: 30, min_strict: 2, splice: true, min_rev: 0.0, orf_fs_bits: 7.0, ends: true, score_full: false, stop_sites: true, stop_margin: f64::INFINITY, join: true, flank_rounds: 3, module: true, alt_size: 0.75, alt_nodes_large: 0.75, alt_refined: true, alt_score_ratio: 0.15, alt_min_exon_bits: 10.0, sibfill: true, refine_stop: -4.0, refine_fs: f64::NAN, split_fs: true, lead: true, cache: true, refine_band: 1000, refine_band_tol: 60, end_gap: true, tail_search: true, tail_cover: 0.8, tail_own_only: true, refine_band_inner: true, refine_ends: 6, refine_ends_min: 5000, refine_ends_miss: 30, refine_seed: 5000, refine_seed_bits: 3.0, refine_seed_pad: 300, fill_seed: 20000, fill_seed_bits: 3.0, frame_rescue: true, rescue_min_nt: 30, rescue_hmm: true, rescue_hmm_margin: 4.0, rescue_path_min_nt: 12, rescue_fill: true,
             threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
         }
     }
@@ -244,6 +251,9 @@ impl Opts {
             "tail_cover" => self.tail_cover = v,
             "tail_own_only" => self.tail_own_only = v != 0.0,
             "refine_band_inner" => self.refine_band_inner = v != 0.0,
+            "refine_ends" => self.refine_ends = v as i64,
+            "refine_ends_min" => self.refine_ends_min = v as i64,
+            "refine_ends_miss" => self.refine_ends_miss = v as i64,
             "refine_seed" => self.refine_seed = v as i64,
             "refine_seed_bits" => self.refine_seed_bits = v,
             "refine_seed_pad" => self.refine_seed_pad = v as i64,
@@ -1090,6 +1100,8 @@ struct JxOut {
     dis: Vec<(usize, i64, i64, bool)>, // kind, genomic position, length, tight
     /// permissive path score minus the stop-free path's (NaN: not aligned)
     stopfree: f64,
+    /// model nodes between the anchors that no exon of the path matches
+    left: i64,
 }
 
 /// A lead or trail exon's junction: its sites as the search found them, with no model nodes to align.
@@ -1107,7 +1119,7 @@ fn lead_junction(c: &Chain, a: &ChainExon, b: &ChainExon, sc: &[u8]) -> JxOut {
     let d = if plus { 1 } else { -1 };
     let sites = JxSites { ok: true, don_g, acc_g, don_site: [on(don_g + d), on(don_g + 2 * d)], acc_site: [on(acc_g - 2 * d), on(acc_g - d)],
                           phase, n_inner: 0, inner: Vec::new(), joined: false };
-    JxOut { sites, pseudo: Pseudo::default(), status: "lead", gap: (acc_g - don_g).abs() - 1, dis: Vec::new(), stopfree: f64::NAN }
+    JxOut { sites, pseudo: Pseudo::default(), status: "lead", gap: (acc_g - don_g).abs() - 1, dis: Vec::new(), stopfree: f64::NAN, left: 0 }
 }
 
 /// The junction's two exons meet across a strict in-frame stop, with no room for an intron and no frameshift.
@@ -1143,6 +1155,16 @@ pub(crate) fn refine_band_cut(a: &ChainExon, b: &ChainExon, gs: i64, ge: i64, f:
     let (first, second) = if a.k1 <= b.k1 { (a, b) } else { (b, a) };
     if f <= 0 || second.k1 - first.k2 - 1 > 0 || ge - gs + 1 <= 2 * f + 200 { return None; }
     Some((gs + f, ge - f))
+}
+
+/// The gap gs..ge between exons a and b, less refine_band nt at each end, to align as intron only first, though model nodes
+/// are missing: when other modules lie in the gap (sib, their block), so that rebase_tails has already searched from this module
+/// to the next. A whole search there tends to fit those nodes with a short stretch that is no exon, and moves the sites to suit it.
+fn refine_ends_cut(a: &ChainExon, b: &ChainExon, gs: i64, ge: i64, sib: Option<(i64, i64)>, o: &Opts) -> Option<(i64, i64)> {
+    let (f, miss, (x, y)) = (o.refine_band, a.k1.max(b.k1) - a.k2.min(b.k2) - 1, sib?);
+    if o.refine_ends < 0 || f <= 0 || miss <= 0 || miss >= o.refine_ends_miss || x <= gs || y >= ge
+        || ge - gs + 1 < o.refine_ends_min.max(2 * f + 201) { return None; }
+    Some((x.min(gs + f), y.max(ge - f)))
 }
 
 fn jx_key(c: &Chain, a: &ChainExon, b: &ChainExon) -> String {
@@ -1237,10 +1259,11 @@ fn refine_all(models: &[Hmm], mid: &HashMap<String, usize>, o: &Opts, cs: &[Chai
                 pseudo = Pseudo::count(&pj.res);
                 dis = pj.res.dis.iter().map(|d| (d.kind as usize, lo - 1 + pj.pos(d.pos), d.n as i64, d.tight)).collect();
             }
-            JxOut { sites, pseudo, status: jx.status.name(), gap: jx.gap, dis, stopfree }
+            let left = pj.res.exons.windows(2).map(|w| (w[1].kf - w[0].kl - 1).max(0)).sum();
+            JxOut { sites, pseudo, status: jx.status.name(), gap: jx.gap, dis, stopfree, left }
         };
-        // a long intron with no exon missing between a and b: only its ends hold the sites
-        let Some(bd) = refine_band_cut(a, b, gs, ge, o.refine_band) else {
+        // the junction through the whole intron
+        let full = |al: &mut Aligner| -> JxOut {
             // refine_seed: wall off every stretch of the intron with nothing exon-like in it
             if o.refine_seed > 0 && sib.is_none() && ge - gs + 1 >= o.refine_seed {
                 let (first, second) = if a.k1 <= b.k1 { (a, b) } else { (b, a) };
@@ -1258,7 +1281,21 @@ fn refine_all(models: &[Hmm], mid: &HashMap<String, usize>, o: &Opts, cs: &[Chai
                     how.set("seeded, then whole");
                 }
             }
-            return solve(al, local(sib).as_slice())
+            solve(al, local(sib).as_slice())
+        };
+        // a long intron with no exon missing between a and b: only its ends hold the sites
+        let Some(bd) = refine_band_cut(a, b, gs, ge, o.refine_band) else {
+            // refine_ends: first only the intron's ends; when they place both sites and leave too few nodes for an exon, that is the junction
+            if let Some(bd) = refine_ends_cut(a, b, gs, ge, sib, o) {
+                how.set("ends");
+                let r = solve(al, local(Some(bd)).as_slice());
+                let room = 3 * (a.k1.max(b.k1) - a.k2.min(b.k2) - 1) + o.refine_band_tol.max(0);
+                let (don_in, acc_in) = if c.strand == b'+' { (a.end, b.start) } else { (a.start, b.end) };
+                let near = r.sites.ok && r.sites.n_inner == 0 && (r.sites.don_g - don_in).abs() <= room && (r.sites.acc_g - acc_in).abs() <= room;
+                if near && r.left <= o.refine_ends { return r; }
+                how.set("ends, then whole");
+            }
+            return full(al);
         };
         how.set("band");
         let r = solve(al, local(Some(sib.map_or(bd, |x| (x.0.min(bd.0), x.1.max(bd.1))))).as_slice());
@@ -1292,7 +1329,7 @@ fn refine_all(models: &[Hmm], mid: &HashMap<String, usize>, o: &Opts, cs: &[Chai
         let gap_of = |t: usize| { let (ci, ia, ib, _) = &uniq[todo[t]]; let (a, b) = (&cs[*ci].ex[*ia], &cs[*ci].ex[*ib]); (a.start.max(b.start) - a.end.min(b.end) - 1).max(0) };
         let nodes_of = |t: usize| { let (ci, ia, ib, _) = &uniq[todo[t]]; let (a, b) = (&cs[*ci].ex[*ia], &cs[*ci].ex[*ib]); b.k2 - a.k1 + 1 };
         eprintln!("[exonfill-prof] refine: {} junctions aligned, {:.1} CPU-s; aligner calls {}", rows.len(), tot, rows.iter().map(|x| x.1 as u64).sum::<u64>());
-        for how in ["whole", "band", "band, then whole", "seeded", "seeded, then whole"] {
+        for how in ["whole", "band", "band, then whole", "seeded", "seeded, then whole", "ends", "ends, then whole"] {
             let v: Vec<&(f64, u32, &str, usize)> = rows.iter().filter(|x| x.2 == how).collect();
             eprintln!("[exonfill-prof]   {:18} {:>6} junctions {:>8.1} CPU-s", how, v.len(), v.iter().map(|x| x.0).sum::<f64>());
         }
@@ -2257,7 +2294,7 @@ fn frame_rescue(cs: &mut [Chain], models: &[Hmm], mid: &HashMap<String, usize>, 
                     }
                     let sites = JxSites { ok: true, don_g, acc_g, don_site: [on(don_g + d), on(don_g + 2 * d)], acc_site: [on(acc_g - 2 * d), on(acc_g - d)],
                                           phase: phase as i32, n_inner: 0, inner: Vec::new(), joined: false };
-                    synth.push((jx_key(c, &ea, &eb), JxOut { sites, pseudo: Pseudo::default(), status: "rescue", gap: (acc_g - don_g).abs() - 1, dis: Vec::new(), stopfree: f64::NAN }));
+                    synth.push((jx_key(c, &ea, &eb), JxOut { sites, pseudo: Pseudo::default(), status: "rescue", gap: (acc_g - don_g).abs() - 1, dis: Vec::new(), stopfree: f64::NAN, left: 0 }));
                     if t + 1 < chainx.len() - 1 { before += eb.end - eb.start + 1; }
                 }
                 for (e, cd) in ex.iter_mut().zip(codons) { e.codon = cd; }

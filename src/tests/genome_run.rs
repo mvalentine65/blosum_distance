@@ -88,7 +88,7 @@ fn test_keep_low_breaks_a_tie_by_coding_order() {
 }
 
 fn jx(gap: i64, dis: Vec<(usize, i64, i64, bool)>) -> JxOut {
-    JxOut { sites: JxSites::default(), pseudo: Pseudo::default(), status: "ok", gap, dis, stopfree: f64::NAN }
+    JxOut { sites: JxSites::default(), pseudo: Pseudo::default(), status: "ok", gap, dis, stopfree: f64::NAN, left: 0 }
 }
 
 #[test]
@@ -323,4 +323,21 @@ fn test_intron_charge_counts_sites_in_half_bits() {
     assert!((at(0.0, 1.0) - at(0.0, 0.0) - unit).abs() < 1e-9);
     // an intron with average sites (14 together) costs what it did before the scale, within a half-bit
     assert!((at(7.0, 7.0) - (14.0 - 30.0)).abs() < 0.5);
+}
+
+#[test]
+fn ends_first_only_past_other_modules() {
+    let ex = |start, end, k1, k2| ChainExon { start, end, k1, k2, src: SRC_INPUT, codon: 0, bits: 0.0, run: false, owes: false, five: 0 };
+    let o = Opts::default();
+    // a module missing 10 nodes before the shared exon, another module's block between them
+    let (a, b) = (ex(1_001, 1_800, 5, 271), ex(40_001, 40_250, 282, 365));
+    let (gs, ge, sib) = (1_801, 40_000, Some((20_000, 20_800)));
+    assert_eq!(refine_ends_cut(&a, &b, gs, ge, sib, &o), Some((2_801, 39_000)));
+    // the block reaches further than the band: walled as far as it goes
+    assert_eq!(refine_ends_cut(&a, &b, gs, ge, Some((2_000, 39_900)), &o), Some((2_000, 39_900)));
+    // no module in the way, a short intron, or room for a real exon: the whole intron
+    assert_eq!(refine_ends_cut(&a, &b, gs, ge, None, &o), None);
+    assert_eq!(refine_ends_cut(&a, &ex(5_001, 5_250, 282, 365), gs, 5_000, Some((3_000, 3_800)), &o), None);
+    assert_eq!(refine_ends_cut(&ex(1_001, 1_800, 5, 240), &b, gs, ge, sib, &o), None);
+    assert_eq!(refine_ends_cut(&a, &b, gs, ge, sib, &Opts { refine_ends: -1, ..Opts::default() }), None);
 }

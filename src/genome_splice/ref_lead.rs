@@ -52,39 +52,111 @@ fn sub(a: u8, b: u8) -> i32 {
 /// Bits of a site score.
 fn bits(s: f64) -> f64 { s / 1.5 / std::f64::consts::LN_2 }
 
-/// Best local alignment of p and q: the residue of q each residue of p pairs with, and identity over the pairs.
-fn local(p: &[u8], q: &[u8]) -> (Vec<Option<usize>>, f64, usize) {
-    let w = q.len() + 1;
-    let (mut h, mut e, mut f) = (vec![0i32; (p.len() + 1) * w], vec![NEG; (p.len() + 1) * w], vec![NEG; (p.len() + 1) * w]);
-    let (mut top, mut at) = (0, (0, 0));
-    for i in 1..=p.len() {
-        for j in 1..=q.len() {
-            let k = i * w + j;
-            e[k] = (e[k - 1] - GE).max(h[k - 1] - GO - GE);
-            f[k] = (f[k - w] - GE).max(h[k - w] - GO - GE);
-            h[k] = (h[k - w - 1] + sub(p[i - 1], q[j - 1])).max(e[k]).max(f[k]).max(0);
-            if h[k] > top { top = h[k]; at = (i, j); }
-        }
+/// References aligned side by side.
+const LANES: usize = 16;
+type Lane = [i16; LANES];
+/// under any score a cell can hold, and far enough from the end of the type to take a gap over the whole reference
+const LOW: i16 = -20_000;
+/// what a column past a reference's end scores
+const PAD: i16 = -1_000;
+/// traceback of a cell: where its score is from (0: the alignment starts), and whether its gaps open there
+const DIAG: u8 = 1;
+const LEFT: u8 = 2;
+const UP: u8 = 3;
+const LEFT_OPEN: u8 = 4;
+const UP_OPEN: u8 = 8;
+
+/// A local alignment: the residue of the reference each residue of p pairs with, identity over the pairs, their number.
+type Local = (Vec<Option<usize>>, f64, usize);
+
+/// Best local alignment of p with each of up to LANES references.
+fn local_lanes(p: &[u8], qs: &[&[u8]]) -> Vec<Local> {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        #[target_feature(enable = "avx2")]
+        unsafe fn wide(p: &[u8], qs: &[&[u8]]) -> Vec<Local> { local_body(p, qs) }
+        // SAFETY: the processor has AVX2
+        return unsafe { wide(p, qs) };
     }
-    let mut map = vec![None; p.len()];
-    let ((mut i, mut j), mut st, mut same, mut n) = (at, 0u8, 0usize, 0usize);
-    while i > 0 && j > 0 {
-        let k = i * w + j;
-        match st {
-            0 if h[k] == 0 => break,
-            0 if h[k] == h[k - w - 1] + sub(p[i - 1], q[j - 1]) => {
-                map[i - 1] = Some(j - 1);
-                n += 1;
-                same += (p[i - 1] == q[j - 1]) as usize;
-                i -= 1;
-                j -= 1;
+    local_body(p, qs)
+}
+
+#[inline(always)]
+fn local_body(p: &[u8], qs: &[&[u8]]) -> Vec<Local> {
+    let n = qs.iter().map(|q| q.len()).max().unwrap_or(0);
+    // each kind of residue in p against every column
+    let mut slot = [usize::MAX; 256];
+    let mut prof: Vec<Lane> = Vec::new();
+    for &a in p {
+        if slot[a as usize] != usize::MAX { continue; }
+        slot[a as usize] = prof.len();
+        for y in 0..n { prof.push(std::array::from_fn(|l| qs.get(l).and_then(|q| q.get(y)).map_or(PAD, |&b| sub(a, b) as i16))); }
+    }
+    let (go, ge) = ((GO + GE) as i16, GE as i16);
+    let mut h = vec![[0i16; LANES]; n + 1];
+    let mut f = vec![[LOW; LANES]; n + 1];
+    let mut tb = vec![[0u8; LANES]; p.len() * n];
+    let (mut top, mut ti, mut tj) = ([0i16; LANES], [0i16; LANES], [0i16; LANES]);
+    for (i, &a) in p.iter().enumerate() {
+        let row = &prof[slot[a as usize]..slot[a as usize] + n];
+        let (mut diag, mut left, mut e) = ([0i16; LANES], [0i16; LANES], [LOW; LANES]);
+        for (y, ((sc, tr), (hc, fc))) in row.iter().zip(&mut tb[i * n..(i + 1) * n]).zip(h[1..].iter_mut().zip(&mut f[1..])).enumerate() {
+            for l in 0..LANES {
+                let (eo, uo) = (left[l] - go, hc[l] - go);
+                let ev = (e[l] - ge).max(eo);
+                let fv = (fc[l] - ge).max(uo);
+                let d = diag[l] + sc[l];
+                let v = d.max(ev).max(fv).max(0);
+                let from = if v == 0 { 0 } else if v == d { DIAG } else if v == ev { LEFT } else { UP };
+                tr[l] = from | if ev == eo { LEFT_OPEN } else { 0 } | if fv == uo { UP_OPEN } else { 0 };
+                diag[l] = hc[l];
+                hc[l] = v;
+                left[l] = v;
+                e[l] = ev;
+                fc[l] = fv;
+                let up = v > top[l];
+                top[l] = if up { v } else { top[l] };
+                ti[l] = if up { i as i16 + 1 } else { ti[l] };
+                tj[l] = if up { y as i16 + 1 } else { tj[l] };
             }
-            0 => st = if h[k] == e[k] { 1 } else { 2 },
-            1 => { if e[k] == h[k - 1] - GO - GE { st = 0; } j -= 1; }
-            _ => { if f[k] == h[k - w] - GO - GE { st = 0; } i -= 1; }
         }
     }
-    (map, same as f64 / n.max(1) as f64, n)
+    qs.iter().enumerate().map(|(l, q)| {
+        let mut map = vec![None; p.len()];
+        let (mut i, mut j, mut st, mut same, mut pairs) = (ti[l] as usize, tj[l] as usize, 0u8, 0usize, 0usize);
+        while i > 0 && j > 0 {
+            let t = tb[(i - 1) * n + j - 1][l];
+            match st {
+                0 => match t & 3 {
+                    0 => break,
+                    DIAG => {
+                        map[i - 1] = Some(j - 1);
+                        pairs += 1;
+                        same += (p[i - 1] == q[j - 1]) as usize;
+                        i -= 1;
+                        j -= 1;
+                    }
+                    s => st = s,
+                },
+                LEFT => { if t & LEFT_OPEN != 0 { st = 0; } j -= 1; }
+                _ => { if t & UP_OPEN != 0 { st = 0; } i -= 1; }
+            }
+        }
+        (map, same as f64 / pairs.max(1) as f64, pairs)
+    }).collect()
+}
+
+/// Best local alignment of p with each reference, in their order.
+fn locals(p: &[u8], qs: &[&[u8]]) -> Vec<Local> {
+    // references of like length together: a batch is as long as its longest
+    let mut order: Vec<usize> = (0..qs.len()).collect();
+    order.sort_by_key(|&i| qs[i].len());
+    let mut out: Vec<Local> = vec![(Vec::new(), 0.0, 0); qs.len()];
+    for c in order.chunks(LANES) {
+        let batch: Vec<&[u8]> = c.iter().map(|&i| qs[i]).collect();
+        for (&i, r) in c.iter().zip(local_lanes(p, &batch)) { out[i] = r; }
+    }
+    out
 }
 
 /// h[x * (q.len() + 1) + y]: score of p[x..] aligned end to end with q[y..].
@@ -200,9 +272,8 @@ pub fn find(code: Code, win: &[u8], cod: usize, first_nt: usize, prot: &[u8], re
     if cs.is_empty() { return None; }
     // the nearest references, each anchored on the residue the row's anchor pairs with
     let head = &p[..p.len().min(anchor + 80)];
-    let mut near: Vec<(f64, &[u8], usize, usize)> = refs.iter().filter_map(|r| {
-        let q = &r[..r.len().min(400)];
-        let (map, id, n) = local(head, q);
+    let qs: Vec<&[u8]> = refs.iter().map(|r| &r[..r.len().min(400)]).collect();
+    let mut near: Vec<(f64, &[u8], usize, usize)> = locals(head, &qs).into_iter().zip(&qs).filter_map(|((map, id, n), &q)| {
         if n < 25 { return None; }
         (anchor..head.len().min(anchor + 40)).find_map(|i| map[i].map(|j| (id, q, i, j)))
     }).collect();

@@ -112,6 +112,52 @@ fn test_orf_window_reads_the_same_from_its_cache() {
     }
 }
 
+/// The rows orf_window writes for the pieces it keeps, and those exons. `all`: every ORF is
+/// aligned and written, so none is passed over for its Forward score.
+#[allow(clippy::too_many_arguments)]
+fn kept_rows(al: &mut Aligner, hmm: &Hmm, w: &[u8], strand: u8, ends: (i64, i64), joined: bool, all: bool, cache: Option<&OrfCache>) -> (Vec<String>, String) {
+    let o = OrfOpts { margin: 5, min_aa: 10, thr: 1.0, near: 100, revthr: 3.0, minm: 12, all, decoy: false,
+                      overlap: 0, anchored: false, rank: false, runs: true };
+    let (mut out, mut kept) = (String::new(), Vec::new());
+    orf_window(al, 0, hmm, code(1).unwrap(), &o, "w0", "g\ts\t+", 0, strand, 1, hmm.m as i64, ends.0, ends.1, w,
+               false, joined, &mut out, &mut kept, cache);
+    (out.lines().filter(|l| l.split('\t').rev().nth(1) != Some("0")).map(String::from).collect(), format!("{kept:?}"))
+}
+
+#[test]
+fn test_orf_window_passes_over_no_orf_it_would_keep() {
+    let hmm = model(PEP);
+    let mut seed = 7u64;
+    let mut rnd = |n: usize| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 33) as usize % n };
+    let mut al = Aligner::default();
+    let mut kept = 0;
+    for case in 0..240 {
+        // random DNA with pieces of the exon in it, some changed beyond the model's reach
+        let mut w: Vec<u8> = Vec::new();
+        for _ in 0..1 + rnd(4) {
+            for _ in 0..rnd(400) { w.push(b"ACGT"[rnd(4)]); }
+            let (n, x) = (10 + rnd(PEP.len() - 10), rnd(60));
+            let at = rnd(PEP.len() - n + 1);
+            let pep: Vec<u8> = PEP[at..at + n].iter().map(|&c| if rnd(100) < x { AA[rnd(20)] } else { c }).collect();
+            w.extend(back(&pep));
+        }
+        for _ in 0..40 + rnd(300) { w.push(b"ACGT"[rnd(4)]); }
+        let len = w.len() as i64;
+        let strand = [b'+', b'-'][rnd(2)];
+        // a gap, the window before an exon and the one after it
+        for ends in [(1, len), (0, len), (1, 0)] {
+            for joined in [false, ends == (1, len)] {
+                let full = kept_rows(&mut al, &hmm, &w, strand, ends, joined, true, None);
+                assert_eq!(kept_rows(&mut al, &hmm, &w, strand, ends, joined, false, None), full, "case {case} {ends:?} {joined}");
+                let cache = OrfCache::default();
+                for _ in 0..2 { assert_eq!(kept_rows(&mut al, &hmm, &w, strand, ends, joined, false, Some(&cache)), full, "case {case} {ends:?} {joined}, cached"); }
+                kept += full.0.len();
+            }
+        }
+    }
+    assert!(kept > 200, "{kept}");
+}
+
 #[test]
 fn test_tandem_array_reads_a_diverged_satellite_at_its_period() {
     let unit = b"AAATGTAAAATGTTTTATTTACATGTTTTTGAA";

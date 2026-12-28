@@ -93,6 +93,16 @@ pub fn keep_piece(p: &Piece, o: &OrfOpts) -> bool {
         && p.bits >= bits_needed(p) && !gap_covered(p)
 }
 
+/// Bits under which a piece of an ORF is not kept wherever in the ORF it lies: the
+/// ORF has `aa` codons and lies `dist` nt or more from the row's exon. Past a row's
+/// end a piece may count in a run (in_run), which asks only that its bits be above 0.
+pub fn least_bits(flank: bool, dist: i64, aa: i64, charge: f32, o: &OrfOpts) -> f32 {
+    if flank { return 0.0; }
+    let far = dist > FAR_NT;
+    let place = 2.0 + if far { 3.0 } else { 0.0 } + if aa < SHORT_AA { 3.0 } else { 0.0 };
+    if dist > o.near { f32::max(place, charge + o.thr) } else { place }
+}
+
 /// nt the pieces of a run may lie apart, and the first from the row's exon
 const RUN_NT: i64 = 1000;
 /// model nodes two pieces of a run may share

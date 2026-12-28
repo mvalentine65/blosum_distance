@@ -3,7 +3,7 @@
 
 use super::align::{residue_code, AlnHit, Dp, Profile};
 use super::chain::{ChainExon, SRC_ORF};
-use super::gate::{in_run, keep_piece, keep_run, owes_intron, run_next, run_start, Piece};
+use super::gate::{in_run, keep_piece, keep_run, least_bits, owes_intron, run_next, run_start, Piece};
 use super::splice::MIN_INTRON;
 use super::hmm::Hmm;
 use super::sites::{revcomp, translate, Code};
@@ -323,7 +323,13 @@ struct Cand {
 /// same values it would compute. Key: model, slice, peptide length and two hashes of it.
 /// model, slice ends, peptide length and two hashes of the peptide
 type OrfKey = (usize, usize, usize, usize, u64, u64);
-type OrfShard = Mutex<HashMap<OrfKey, (AlnHit, AlnHit)>>;
+/// Forward bits, and both hits once a window needed them
+type OrfScore = (f32, Option<(AlnHit, AlnHit)>);
+type OrfShard = Mutex<HashMap<OrfKey, OrfScore>>;
+
+/// Bits an ORF's Forward may lie under what a window asks and still be aligned: the
+/// generic aligner, used when the fast one's decoding overflows, scores a little apart.
+const LEAST_SLACK: f32 = 0.5;
 
 pub struct OrfCache {
     shards: Vec<OrfShard>,
@@ -371,41 +377,12 @@ pub fn orf_window(al: &mut Aligner, hmm_id: usize, hmm: &Hmm, code: Code, o: &Or
     if b < a {
         return;
     }
-    let one_sided = o.anchored && up != dn;
-    let mut cands: Vec<Cand> = Vec::new();
-    let mut score = |aa: &[u8], start: i64, cands: &mut Vec<Cand>| {
-        let n = aa.len() as i64;
-        let ra: Vec<u8> = aa.iter().rev().copied().collect();
-        let (mut ca, mut cb) = (a, b);
-        if one_sided {
-            if up { cb = b.min(a + n + 10) } else { ca = a.max(b - n - 10) }
-        }
-        // the peptide's hit and its reversal's, from the cache when a window sharing the slice scored it
-        let key = cache.map(|_| OrfCache::key(hmm_id, ca as usize, cb as usize, aa));
-        let got = match (cache, key) { (Some(c), Some(k)) => c.shard(&k).lock().unwrap().get(&k).copied(), _ => None };
-        if let Some(c) = cache { (if got.is_some() { &c.hit } else { &c.miss }).fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
-        let (hf, hr) = match got {
-            Some(x) => x,
-            None => {
-                al.set(hmm_id, hmm, ca as usize, cb as usize);
-                let x = (al.one(aa), al.one(&ra));
-                if let (Some(c), Some(k)) = (cache, key) { c.shard(&k).lock().unwrap().insert(k, x); }
-                x
-            }
-        };
-        let (fh, rh) = if o.decoy { (hr, hf) } else { (hf, hr) };
-        let olo = start + 1;
-        let ohi = start + 3 * n;
-        let slo = if fh.nmatch > 0 { start + 3 * (fh.rf as i64 - 1) + 1 } else { olo };
-        let shi = if fh.nmatch > 0 { start + 3 * fh.rl as i64 } else { ohi };
-        let mut d = 1i64 << 30;
-        if alo > 0 { d = d.min(if slo > alo { slo - alo } else if alo > shi { alo - shi } else { 0 }); }
-        if ahi > 0 { d = d.min(if ahi > shi { ahi - shi } else if slo > ahi { slo - ahi } else { 0 }); }
-        let fp: &[u8] = if o.decoy { &ra } else { aa };
-        let rep = fh.nmatch > 0 && (is_repeat(&fp[(fh.rf - 1) as usize..fh.rl as usize], hmm, fh.kf as i64, fh.kl as i64)
-            || (fh.nmatch >= o.minm && fh.bits - rh.bits >= o.revthr && tandem(&s[(slo - 1) as usize..shi as usize], hmm, fh.kf as i64, fh.kl as i64)));
-        cands.push(Cand { slo, shi, nmatch: fh.nmatch, kf: fh.kf, kl: fh.kl, dist: d, kept: false, bits: fh.bits, margin: fh.bits - rh.bits, rep, run: false, owes: false });
-    };
+    let flank = up != dn;
+    // a piece between exons that join on their own is refused whatever it scores (gap_covered)
+    if joined && !flank && !o.all { return; }
+    let one_sided = o.anchored && flank;
+    // the ORFs, stop to stop: residues and start
+    let mut orfs: Vec<(Vec<u8>, i64)> = Vec::new();
     for f in 0..3usize {
         let mut aa: Vec<u8> = Vec::new();
         let mut start = f as i64;
@@ -415,16 +392,64 @@ pub fn orf_window(al: &mut Aligner, hmm_id: usize, hmm: &Hmm, code: Code, o: &Or
             if c != b'*' {
                 aa.push(c);
             } else {
-                if aa.len() >= o.min_aa { score(&aa, start, &mut cands); }
+                if aa.len() >= o.min_aa { orfs.push((std::mem::take(&mut aa), start)); }
                 aa.clear();
                 start = i as i64 + 3;
             }
             i += 3;
         }
-        if aa.len() >= o.min_aa { score(&aa, start, &mut cands); }
+        if aa.len() >= o.min_aa { orfs.push((aa, start)); }
     }
-    let adj = if cands.len() > 1 { (cands.len() as f32).log2() } else { 0.0 };
-    let flank = up != dn;
+    let adj = if orfs.len() > 1 { (orfs.len() as f32).log2() } else { 0.0 };
+    // an ORF whose Forward falls short of any piece the window could keep needs no alignment
+    let filter = !(o.all || o.decoy || (o.rank && flank));
+    let dist_of = |slo: i64, shi: i64| {
+        let mut d = 1i64 << 30;
+        if alo > 0 { d = d.min(if slo > alo { slo - alo } else if alo > shi { alo - shi } else { 0 }); }
+        if ahi > 0 { d = d.min(if ahi > shi { ahi - shi } else if slo > ahi { slo - ahi } else { 0 }); }
+        d
+    };
+    let mut cands: Vec<Cand> = Vec::new();
+    let mut score = |aa: &[u8], start: i64, cands: &mut Vec<Cand>| {
+        let n = aa.len() as i64;
+        let (mut ca, mut cb) = (a, b);
+        if one_sided {
+            if up { cb = b.min(a + n + 10) } else { ca = a.max(b - n - 10) }
+        }
+        // the peptide's hit and its reversal's, from the cache when a window sharing the slice scored it
+        let key = cache.map(|_| OrfCache::key(hmm_id, ca as usize, cb as usize, aa));
+        let got = match (cache, key) { (Some(c), Some(k)) => c.shard(&k).lock().unwrap().get(&k).copied(), _ => None };
+        if let Some(c) = cache { (if got.is_some() { &c.hit } else { &c.miss }).fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+        let (olo, ohi) = (start + 1, start + 3 * n);
+        let (hf, hr) = match got {
+            Some((_, Some(x))) => x,
+            _ => {
+                al.set(hmm_id, hmm, ca as usize, cb as usize);
+                if filter {
+                    let bits = got.map_or_else(|| al.fwd_bits(aa), |g| g.0);
+                    if bits < least_bits(flank, dist_of(olo, ohi), n, adj, o) - LEAST_SLACK {
+                        if let (Some(c), Some(k), true) = (cache, key, got.is_none()) { c.shard(&k).lock().unwrap().insert(k, (bits, None)); }
+                        cands.push(Cand { slo: olo, shi: ohi, nmatch: 0, kf: 0, kl: 0, dist: 0, kept: false, bits, margin: 0.0, rep: false, run: false, owes: false });
+                        return;
+                    }
+                }
+                let ra: Vec<u8> = aa.iter().rev().copied().collect();
+                let x = (al.one(aa), al.one(&ra));
+                if let (Some(c), Some(k)) = (cache, key) { c.shard(&k).lock().unwrap().insert(k, (x.0.bits, Some(x))); }
+                x
+            }
+        };
+        let (fh, rh) = if o.decoy { (hr, hf) } else { (hf, hr) };
+        let slo = if fh.nmatch > 0 { start + 3 * (fh.rf as i64 - 1) + 1 } else { olo };
+        let shi = if fh.nmatch > 0 { start + 3 * fh.rl as i64 } else { ohi };
+        let d = dist_of(slo, shi);
+        let rev: Vec<u8>;
+        let fp: &[u8] = if o.decoy { rev = aa.iter().rev().copied().collect(); &rev } else { aa };
+        let rep = fh.nmatch > 0 && (is_repeat(&fp[(fh.rf - 1) as usize..fh.rl as usize], hmm, fh.kf as i64, fh.kl as i64)
+            || (fh.nmatch >= o.minm && fh.bits - rh.bits >= o.revthr && tandem(&s[(slo - 1) as usize..shi as usize], hmm, fh.kf as i64, fh.kl as i64)));
+        cands.push(Cand { slo, shi, nmatch: fh.nmatch, kf: fh.kf, kl: fh.kl, dist: d, kept: false, bits: fh.bits, margin: fh.bits - rh.bits, rep, run: false, owes: false });
+    };
+    for (aa, start) in &orfs { score(aa, *start, &mut cands); }
     let piece = |c: &Cand, cands: &[Cand]| {
         let charge = if o.rank && flank {
             (1.0 + cands.iter().filter(|x| x.dist < c.dist).count() as f32).log2()

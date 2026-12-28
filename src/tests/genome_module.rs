@@ -69,3 +69,57 @@ fn test_score_gate_drops_a_hit_scoring_under_the_ratio_of_its_exon() {
     assert!(gate_keeps(1.0, 0.3, 3.0, 10.0)); // a near-zero exon says nothing about its copies
     assert!(gate_keeps(1.0, 0.0, 40.0, 10.0)); // ratio 0: gate off
 }
+
+/// A model of `pep`, its residue at 0.8 per node.
+fn model(pep: &[u8]) -> Hmm {
+    const AA: &[u8; 20] = b"ACDEFGHIKLMNPQRSTVWY";
+    let nl = |p: f64| format!("{:.5}", -p.ln());
+    let row = |r: Option<u8>| AA.iter().map(|&a| nl(match r { Some(x) if x == a => 0.8, Some(_) => 0.2 / 19.0, None => 0.05 })).collect::<Vec<_>>().join(" ");
+    let tr = |last: bool| [nl(0.95), nl(0.02), if last { "*".into() } else { nl(0.03) }, nl(0.5), nl(0.5), nl(0.5), nl(0.5)].join(" ");
+    let mut s = format!("HMMER3/f\nNAME  t\nLENG  {}\nALPH  amino\nHMM          A\n            m->m\n  COMPO   {}\n          {}\n          {}\n",
+                        pep.len(), row(None), row(None), tr(false));
+    for (k, &r) in pep.iter().enumerate() {
+        s += &format!("{:7} {} {}\n          {}\n          {}\n", k + 1, row(Some(r)), k + 1, row(None), tr(k + 1 == pep.len()));
+    }
+    s += "//\n";
+    let path = std::env::temp_dir().join(format!("module_test_{}.hmm", std::process::id()));
+    std::fs::write(&path, s).unwrap();
+    let h = crate::genome_splice::hmm::read_hmms(path.to_str().unwrap(), 1).unwrap().remove(0);
+    let _ = std::fs::remove_file(&path);
+    h
+}
+
+#[test]
+fn copies_are_the_same_when_idle_workers_take_stretches() {
+    // an exon, then 60 kb with a worn copy of it every 9 kb or so
+    let mut x = 5u64;
+    let mut rnd = move |n: u64| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x >> 11) % n };
+    let hmm = model(AF);
+    let mut sc: Vec<u8> = back(AF);
+    let end = sc.len() as i64;
+    for _ in 0..6 {
+        for _ in 0..8000 + rnd(2000) { sc.push(b"ACGT"[rnd(4) as usize]); }
+        let mut p = AF.to_vec();
+        for r in p.iter_mut() { if rnd(20) < 9 { *r = b"ACDEFGHIKLMNPQRSTVWY"[rnd(20) as usize]; } }
+        sc.extend(back(&p));
+    }
+    let g = code(1).unwrap();
+    let e = ChainExon { k1: 1, k2: AF.len() as i64, ..exon(1, end) };
+    let find = |al: &mut Aligner| -> Vec<_> {
+        copies(al, 0, &hmm, g, b'+', &e, &sc, end + 1, sc.len() as i64, 0.75, 0.5, 0..3).into_iter().map(|(e, m)| (e.start, e.end, e.k1, e.k2, m.to_bits())).collect()
+    };
+    let alone = find(&mut Aligner::default());
+    assert!(alone.len() >= 4, "copies found: {}", alone.len());
+    for _ in 0..5 {
+        let crew = std::sync::Arc::new(Crew::new(4));
+        let shared = std::thread::scope(|sc| {
+            for _ in 0..3 { sc.spawn(|| crew.work(&mut Aligner::default(), |_| ())); }
+            let mut al = Aligner::default();
+            al.sw.crew = Some(crew.clone());
+            let mut got = Vec::new();
+            crew.work(&mut al, |al| got = find(al));
+            got
+        });
+        assert_eq!(alone, shared);
+    }
+}

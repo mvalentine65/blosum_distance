@@ -8,9 +8,13 @@
 //! N-terminal row's tail for the rebase step. seq_copy finds a sibling row's exon
 //! again in a row's gap by the exon's own residues (BLOSUM62), for sibling_fill.
 
+use super::crew::{Crew, Share};
+use std::collections::HashMap;
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::fmt::Write as _;
 
 use super::chain::{Chain, ChainExon, SRC_ALT, SRC_SIBFILL};
+use super::align::AlnHit;
 use super::hmm::Hmm;
 use super::orf::{is_repeat, tandem, translate_frame, Aligner};
 use super::sites::{revcomp, Code};
@@ -70,24 +74,126 @@ fn gate_keeps(bits: f32, ratio: f32, exon_bits: f32, min_exon_bits: f32) -> bool
     ratio <= 0.0 || exon_bits < min_exon_bits || bits >= ratio * exon_bits
 }
 
+/// The nodes a scan aligns with.
+#[derive(Clone, Copy)]
+struct Nodes<'a> { hid: usize, hmm: &'a Hmm, a: usize, b: usize }
+
+/// A stretch of a reading frame: frame, first residue, end.
+type Stretch = (usize, usize, usize);
+
+/// Best hits of the stretches of a scan. Each hit leaves the stretches either side of it to search; idle workers take
+/// those ahead of the scan, which asks for them in its own order. A stretch's hit depends on nothing but the stretch.
+struct Stretches<'a> {
+    nodes: Nodes<'a>,
+    aa: &'a [(usize, Vec<u8>, Vec<u8>)],
+    least: f64,
+    crew: Option<&'a Crew>,
+    st: Mutex<Found>,
+    cv: Condvar,
+}
+/// hit: None while it is worked out
+#[derive(Default)]
+struct Found { todo: Vec<Stretch>, hit: HashMap<Stretch, Option<Option<AlnHit>>>, closed: bool }
+
+/// Residues in a stretch worth handing to another worker, and in a scan worth offering.
+const SHARE_STRETCH: usize = 1000;
+const SHARE_SCAN: usize = 3000;
+
+impl Stretches<'_> {
+    fn lock(&self) -> MutexGuard<'_, Found> { self.st.lock().unwrap_or_else(|e| e.into_inner()) }
+    /// The best hit of a stretch; None when Forward alone settles it.
+    fn align(&self, al: &mut Aligner, (n, s0, e0): Stretch) -> Option<AlnHit> {
+        let aa = &self.aa[n].2[s0..e0];
+        // Forward alone settles most stretches (the bits a full run reports)
+        (al.fwd_bits(aa) >= MIN_BITS).then(|| al.one(aa))
+    }
+    /// Work out a stretch taken from the list, and list the two its hit leaves.
+    fn take(&self, al: &mut Aligner, x: Stretch) -> Option<AlnHit> {
+        let h = self.align(al, x);
+        let (n, s0, e0) = x;
+        let mut g = self.lock();
+        if let Some(h) = h.filter(|h| h.nmatch > 0 && h.bits >= MIN_BITS) {
+            for y in [(n, s0, s0 + h.rf as usize - 1), (n, s0 + h.rl as usize, e0)] {
+                if y.2 - y.1 >= SHARE_STRETCH && (y.2 - y.1) as f64 >= self.least && !g.closed && !g.hit.contains_key(&y) { g.todo.push(y); }
+            }
+        }
+        g.hit.insert(x, Some(h));
+        drop(g);
+        self.cv.notify_all();
+        if let Some(c) = self.crew { c.ring(); }
+        h
+    }
+    fn get(&self, al: &mut Aligner, x: Stretch) -> Option<AlnHit> {
+        if self.crew.is_none() || x.2 - x.1 < SHARE_STRETCH { return self.align(al, x); }
+        let mut g = self.lock();
+        loop {
+            match g.hit.get(&x) {
+                Some(Some(h)) => return *h,
+                Some(None) => {
+                    if self.crew.is_some_and(|c| c.failed()) { panic!("another exonfill worker panicked"); }
+                    g = self.cv.wait_timeout(g, std::time::Duration::from_millis(20)).unwrap_or_else(|e| e.into_inner()).0;
+                }
+                None => {
+                    g.todo.retain(|y| *y != x);
+                    g.hit.insert(x, None);
+                    drop(g);
+                    return self.take(al, x);
+                }
+            }
+        }
+    }
+}
+
+impl Share for Stretches<'_> {
+    fn open(&self) -> bool { !self.lock().todo.is_empty() }
+    fn help(&self, al: &mut Aligner) {
+        al.set(self.nodes.hid, self.nodes.hmm, self.nodes.a, self.nodes.b);
+        loop {
+            let x = {
+                let mut g = self.lock();
+                let Some(i) = (0..g.todo.len()).max_by_key(|&i| g.todo[i].2 - g.todo[i].1) else { return };
+                let x = g.todo.swap_remove(i);
+                g.hit.insert(x, None);
+                x
+            };
+            self.take(al, x);
+        }
+    }
+}
+
 /// Copies of exon x (xlen residues) in lo..hi, each with its bits over its reversal (aligner set to x's nodes).
 #[allow(clippy::too_many_arguments)]
-fn scan(al: &mut Aligner, hmm: &Hmm, code: Code, strand: u8, x: &ChainExon, xlen: usize, sc: &[u8], lo: i64, hi: i64, size: f64, nodes_large: f64,
-        frames: std::ops::Range<usize>, mut gate: Option<&mut ScoreGate>, out: &mut Vec<(ChainExon, f32)>) {
+fn scan(al: &mut Aligner, nodes: Nodes, code: Code, strand: u8, x: &ChainExon, xlen: usize, sc: &[u8], lo: i64, hi: i64, size: f64, nodes_large: f64,
+        frames: std::ops::Range<usize>, gate: Option<&mut ScoreGate>, out: &mut Vec<(ChainExon, f32)>) {
     if hi - lo + 1 < 3 * (size * xlen as f64) as i64 || hi as usize > sc.len() || lo < 1 { return; }
     let xspan = x.k2 - x.k1 + 1;
     let s = oriented(sc, lo, hi, strand);
-    for f in frames {
+    // frame, its translation, and that with stops as X
+    let read: Vec<(usize, Vec<u8>, Vec<u8>)> = frames.map(|f| {
         let raw = translate_frame(code, &s, f);
-        let aa: Vec<u8> = raw.iter().map(|&q| if q == b'*' { b'X' } else { q }).collect();
+        let aa = raw.iter().map(|&q| if q == b'*' { b'X' } else { q }).collect();
+        (f, raw, aa)
+    }).collect();
+    let crew = al.sw.crew.clone().filter(|_| read.iter().map(|x| x.2.len()).sum::<usize>() >= SHARE_SCAN);
+    let least = size * xlen as f64;
+    let whole = read.iter().enumerate().map(|(n, x)| (n, 0, x.2.len())).filter(|x| x.2 >= SHARE_STRETCH && x.2 as f64 >= least).collect();
+    let found = Stretches { nodes, aa: &read, least, crew: crew.as_deref(), st: Mutex::new(Found { todo: whole, ..Default::default() }), cv: Condvar::new() };
+    let search = || search(al, nodes.hmm, strand, x, xlen, xspan, &s, &found, lo, hi, size, nodes_large, gate, out);
+    match crew.as_deref() { Some(c) => c.offer(&found, search), None => search() }
+}
+
+/// scan()'s reading frames, each from its best hit outward.
+#[allow(clippy::too_many_arguments)]
+fn search(al: &mut Aligner, hmm: &Hmm, strand: u8, x: &ChainExon, xlen: usize, xspan: i64, s: &[u8], found: &Stretches, lo: i64, hi: i64, size: f64,
+          nodes_large: f64, mut gate: Option<&mut ScoreGate>, out: &mut Vec<(ChainExon, f32)>) {
+    for (n, (f, raw, aa)) in found.aa.iter().enumerate() {
+        let f = *f;
         let mut todo = vec![(0usize, aa.len())];
         let mut tried = 0;
         while let Some((s0, e0)) = todo.pop() {
             if tried >= MAX_HITS || ((e0 - s0) as f64) < size * xlen as f64 { continue; }
             tried += 1;
-            // Forward alone settles most stretches (the bits a full run reports)
-            if al.fwd_bits(&aa[s0..e0]) < MIN_BITS { continue; }
-            let h = al.one(&aa[s0..e0]);
+            let Some(h) = found.get(al, (n, s0, e0)) else { continue };
             let dbg = TAIL_DEBUG.with(|d| d.get());
             if h.nmatch == 0 || h.bits < MIN_BITS { if dbg { eprintln!("[tails]     frame {f} stretch {s0}-{e0} aa: best hit {:.1} bits < {MIN_BITS}", h.bits); } continue; }
             let (hs, he) = (s0 + h.rf as usize - 1, s0 + h.rl as usize - 1);
@@ -127,6 +233,10 @@ fn scan(al: &mut Aligner, hmm: &Hmm, code: Code, strand: u8, x: &ChainExon, xlen
             out.push((ChainExon { start: gs, end: ge, k1: kf, k2: kl, src: SRC_ALT, codon: 0, bits: 0.0, run: false, owes: false }, margin));
         }
     }
+    // nothing more is needed (a frame gives up after MAX_HITS)
+    let mut g = found.lock();
+    g.closed = true;
+    g.todo.clear();
 }
 
 /// Alternatives of exon j (0 < j < last) of chain c.
@@ -141,7 +251,8 @@ pub fn alternatives(al: &mut Aligner, hid: usize, hmm: &Hmm, code: Code, c: &Cha
     let x = c.ex[j];
     let (a, b) = (1.max(x.k1 - MARGIN), m.min(x.k2 + MARGIN));
     if x.start < 1 || x.end as usize > sc.len() || b < a { return Vec::new(); }
-    al.set(hid, hmm, a as usize, b as usize);
+    let nodes = Nodes { hid, hmm, a: a as usize, b: b as usize };
+    al.set(hid, hmm, nodes.a, nodes.b);
     let (xlen, xbits) = exon_bits(al, code, sc, &x, c.strand);
     if xlen == 0 { return Vec::new(); }
     let mut gate = ScoreGate {
@@ -155,7 +266,7 @@ pub fn alternatives(al: &mut Aligner, hid: usize, hmm: &Hmm, code: Code, c: &Cha
         if let Some((s0, s1)) = stop {
             if p.end < x.start { lo = lo.max(s1 + 1); } else { hi = hi.min(s0 - 1); }
         }
-        scan(al, hmm, code, c.strand, &x, xlen, sc, lo, hi, size, nodes_large, 0..3, Some(&mut gate), &mut out);
+        scan(al, nodes, code, c.strand, &x, xlen, sc, lo, hi, size, nodes_large, 0..3, Some(&mut gate), &mut out);
     }
     out.into_iter().map(|(e, _)| e).collect()
 }
@@ -167,9 +278,10 @@ pub fn copies(al: &mut Aligner, hid: usize, hmm: &Hmm, code: Code, strand: u8, x
     let (a, b) = (1.max(x.k1 - MARGIN), (hmm.m as i64).min(x.k2 + MARGIN));
     let mut out = Vec::new();
     if x.start < 1 || x.end as usize > sc.len() || b < a { return out; }
-    al.set(hid, hmm, a as usize, b as usize);
+    let nodes = Nodes { hid, hmm, a: a as usize, b: b as usize };
+    al.set(hid, hmm, nodes.a, nodes.b);
     let (xlen, _) = exon_bits(al, code, sc, x, strand);
-    if xlen > 0 { scan(al, hmm, code, strand, x, xlen, sc, lo, hi, size, nodes_large, frames, None, &mut out); }
+    if xlen > 0 { scan(al, nodes, code, strand, x, xlen, sc, lo, hi, size, nodes_large, frames, None, &mut out); }
     out
 }
 

@@ -14,6 +14,9 @@
 //! either, and anchor nodes more than slack from the gap may not place codons
 //! in it.
 
+use super::crew::Crew;
+use super::pages::Pages;
+use std::sync::Arc;
 use super::hmm::{Hmm, DD, DM, MD, MM};
 use super::sites::{acceptor_default, base, cod64, splice_scores, translate, AccTable, Code, RES_STOP, RES_X, STANDARD};
 
@@ -253,16 +256,21 @@ fn dec_m(w: u32) -> i8 { [-1, 0, 5, 6][field(w, B_M, 2) as usize] }
 /// Per-worker buffers for the spliced aligner, reused across junctions.
 #[derive(Default)]
 pub struct SpliceWork {
-    ptr: Vec<u32>,
-    md: Vec<i32>,
+    ptr: Pages<u32>,
+    md: Pages<i32>,
+    /// lanes: what each column allows, and the row above
+    cols: Pages<f64>,
     last: Vec<f64>,
     w: usize,
+    /// the workers this one belongs to
+    pub crew: Option<Arc<Crew>>,
 }
 
 impl SpliceWork {
     fn prepare(&mut self, cells: usize, d: usize) {
-        if self.ptr.len() < cells { self.ptr.resize(cells, 0); }
-        if self.md.len() < cells { self.md.resize(cells, -1); }
+        // every cell's ptr is written; md only where a split codon is, which is where it is read
+        self.ptr.grow(cells, true);
+        self.md.grow(cells, false);
         self.last.clear();
         self.last.resize(d + 1, NEG);
         self.w = d + 1;

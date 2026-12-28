@@ -6,6 +6,7 @@ pub mod arrays;
 #[cfg(target_arch = "x86_64")]
 pub mod avx;
 pub mod chain;
+mod crew;
 pub mod gate;
 pub mod gff;
 pub mod hmm;
@@ -13,6 +14,7 @@ pub mod junction;
 pub mod lead;
 pub mod module;
 pub mod orf;
+mod pages;
 pub mod pseudo;
 pub mod refine;
 pub mod run;

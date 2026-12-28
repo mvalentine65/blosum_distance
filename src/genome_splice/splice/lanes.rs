@@ -5,79 +5,172 @@
 //! block above comes from the `edge` arrays, which each block overwrites behind itself. Blocks advance in tiles of
 //! TILE steps, each block three steps behind the one above, so a tile's state stays in cache. Every addition and
 //! comparison is kernel_body's, in its order: scores, pointers and ties come out the same.
+//!
+//! Idle workers (crew) take tiles of a long locus: whoever takes a tile runs every block over it, each block once the
+//! tile to the left is done with that block. A block then has its own past and the row above complete, and the blocks
+//! below are far enough behind not to need what it overwrites, so the order of the work changes, not its result.
 
 use super::*;
+use super::super::crew::Share;
+use super::super::orf::Aligner;
 use std::arch::x86_64::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const L: usize = 4;
 /// Column arrays start this many columns before column 0 and run as far past the last.
 const PAD: usize = 8;
 const TILE: usize = 512;
+/// Columns a step reads ahead of its last lane (the codon a split one ending there competes with).
+const AHEAD: usize = 3;
 const YES: f64 = f64::from_bits(u64::MAX);
 const NO: f64 = 0.0;
 
 /// Per column, what a cell there may do: masks (all ones or 0) and scores.
-#[derive(Default)]
 struct Columns {
-    codon: [Vec<f64>; 2], // a codon may end here: [any row, anchor row]
-    insert: Vec<f64>, stop: Vec<f64>,
-    shift1: Vec<f64>, shift2: Vec<f64>,
-    zone: Vec<f64>, near: Vec<f64>, intron: Vec<f64>, skip: Vec<f64>, reset: Vec<f64>,
-    don: Vec<f64>, acc: Vec<f64>, valid: Vec<f64>,
-    open1: [Vec<f64>; 2], open2: [Vec<f64>; 2], // a split codon's donor: [any node, anchor node]
-    close1: [Vec<f64>; 2], close2: [Vec<f64>; 2],
-    aa: Vec<u8>,
+    codon: [*mut f64; 2], // a codon may end here: [any row, anchor row]
+    insert: *mut f64, stop: *mut f64,
+    shift1: *mut f64, shift2: *mut f64,
+    zone: *mut f64, near: *mut f64, intron: *mut f64, skip: *mut f64, reset: *mut f64,
+    don: *mut f64, acc: *mut f64, valid: *mut f64,
+    open1: [*mut f64; 2], open2: [*mut f64; 2], // a split codon's donor: [any node, anchor node]
+    close1: [*mut f64; 2], close2: [*mut f64; 2],
+    aa: *mut u8,
 }
+const COLUMNS: usize = 23;
 
-#[allow(clippy::too_many_arguments)]
-fn columns(t: &Tables, ok: &[bool], in_gap: &[bool], wl: &[bool], bar: &[bool], gapb: &[bool], ins_stop: bool, stop: f64) -> Columns {
-    let d = t.d;
-    let n = d + 1 + 2 * PAD;
-    let blank = |x: f64| vec![x; n];
-    let pair = || [vec![NO; n], vec![NO; n]];
-    let mut c = Columns {
-        codon: pair(), insert: blank(NO), stop: blank(0.0), shift1: blank(NO), shift2: blank(NO), zone: blank(NO), near: blank(NO),
-        intron: blank(NO), skip: blank(NO), reset: blank(NO), don: blank(NEG), acc: blank(NEG), valid: blank(NO),
-        open1: pair(), open2: pair(), close1: pair(), close2: pair(), aa: vec![0; n],
-    };
-    let m = |b: bool| if b { YES } else { NO };
-    let base = |p: usize| t.tb[p] < 4 && !bar[p];
-    for k in 0..=d {
-        let i = k + PAD;
-        c.valid[i] = YES;
-        let ck = t.codaa[k];
-        let cod = k >= 3 && ck >= 0 && ok[k];
-        c.codon[0][i] = m(cod);
-        c.codon[1][i] = m(cod && !in_gap[k]);
-        c.insert[i] = m(ins_stop || ck != RES_STOP as i32);
-        c.stop[i] = if ck == RES_STOP as i32 { stop } else { 0.0 };
-        c.aa[i] = ck.max(0) as u8;
-        c.shift1[i] = m(k >= 1 && !wl[k - 1]);
-        c.shift2[i] = m(k >= 2 && !wl[k - 1] && !wl[k - 2]);
-        if k < d {
-            let (z, ki) = (t.zstart[k], k as i64);
-            c.zone[i] = m(z >= 0);
-            c.near[i] = m(z >= 0 && ki > z);
-            c.intron[i] = m(z >= 0 && ki - MIN_INTRON as i64 + 1 >= z);
-            c.skip[i] = m(z >= 0 && ki - SKIP_INTRON as i64 + 1 >= z);
-            c.reset[i] = m(z >= 0 && (ki <= z || k == 0));
-            c.don[i] = t.don[k];
-            c.acc[i] = t.acc[k];
+/// What the columns are worked out from.
+struct Marks<'a> { ok: &'a [bool], in_gap: &'a [bool], wl: &'a [bool], bar: &'a [bool], gapb: &'a [bool], ins_stop: bool, stop: f64 }
+
+impl Columns {
+    /// Over `at`: room for COLUMNS arrays of n, zeros.
+    unsafe fn over(at: *mut f64, n: usize) -> Columns {
+        let c = |i: usize| at.add(i * n);
+        Columns {
+            codon: [c(0), c(1)], insert: c(2), stop: c(3), shift1: c(4), shift2: c(5), zone: c(6), near: c(7), intron: c(8), skip: c(9), reset: c(10),
+            don: c(11), acc: c(12), valid: c(13), open1: [c(14), c(15)], open2: [c(16), c(17)], close1: [c(18), c(19)], close2: [c(20), c(21)],
+            aa: c(22) as *mut u8,
+        }
+    }
+
+    /// Work out places i0..i1 of every array (a place is a column + PAD); those off the locus allow nothing.
+    unsafe fn fill(&self, t: &Tables, m: &Marks, i0: usize, i1: usize) {
+        let d = t.d;
+        let yes = |b: bool| if b { YES } else { NO };
+        let base = |p: usize| t.tb[p] < 4 && !m.bar[p];
+        for i in i0..i1 {
+            // the buffer may hold an earlier locus: every array is written
+            let set = |a: *mut f64, v: f64| *a.add(i) = v;
+            let on = i >= PAD && i - PAD <= d;
+            let k = i.wrapping_sub(PAD);
+            let ck = if on { t.codaa[k] } else { -1 };
+            let cod = on && k >= 3 && ck >= 0 && m.ok[k];
+            set(self.valid, yes(on));
+            set(self.codon[0], yes(cod));
+            set(self.codon[1], yes(cod && !m.in_gap[k]));
+            set(self.insert, yes(on && (m.ins_stop || ck != RES_STOP as i32)));
+            set(self.stop, if ck == RES_STOP as i32 { m.stop } else { 0.0 });
+            *self.aa.add(i) = ck.max(0) as u8;
+            set(self.shift1, yes(on && k >= 1 && !m.wl[k - 1]));
+            set(self.shift2, yes(on && k >= 2 && !m.wl[k - 1] && !m.wl[k - 2]));
+            let inside = on && k < d;
+            let (z, ki, don, acc) = if inside { (t.zstart[k], k as i64, t.don[k], t.acc[k]) } else { (-1, 0, NEG, NEG) };
+            set(self.zone, yes(z >= 0));
+            set(self.near, yes(z >= 0 && ki > z));
+            set(self.intron, yes(z >= 0 && ki - MIN_INTRON as i64 + 1 >= z));
+            set(self.skip, yes(z >= 0 && ki - SKIP_INTRON as i64 + 1 >= z));
+            set(self.reset, yes(z >= 0 && (ki <= z || k == 0)));
+            set(self.don, don);
+            set(self.acc, acc);
             for a in 0..2 {
-                let free = |p: usize| base(p) && !(a == 1 && gapb[p]);
-                c.open1[a][i] = m(t.don[k] > HALF && k >= 1 && free(k - 1));
-                c.open2[a][i] = m(t.don[k] > HALF && k >= 2 && free(k - 2) && free(k - 1));
-                let shut = z >= 0 && t.acc[k] > HALF && free(k + 1);
-                c.close2[a][i] = m(shut);
-                c.close1[a][i] = m(shut && k + 2 <= d && free(k + 2));
+                let free = |p: usize| base(p) && !(a == 1 && m.gapb[p]);
+                set(self.open1[a], yes(don > HALF && k >= 1 && free(k - 1)));
+                set(self.open2[a], yes(don > HALF && k >= 2 && free(k - 2) && free(k - 1)));
+                let shut = z >= 0 && acc > HALF && free(k + 1);
+                set(self.close2[a], yes(shut));
+                set(self.close1[a], yes(shut && k + 2 <= d && free(k + 2)));
             }
         }
     }
-    c
 }
 
-/// Values of the row above the next block, by column.
-struct Edge { bin: Vec<f64>, h1: Vec<f64>, h2: Vec<f64>, h1d: Vec<i64>, h2d: Vec<i64>, ml: Vec<f64>, x: Vec<f64>, il: Vec<f64>, il1: Vec<f64>, il2: Vec<f64> }
+/// Where tiles write: the edge (the row above the next block, by column), the pointers and the end scores.
+/// Two tiles never write the same place at once.
+#[derive(Clone, Copy)]
+struct To { bin: *mut f64, h1: *mut f64, h2: *mut f64, h1d: *mut i64, h2d: *mut i64, ml: *mut f64, x: *mut f64, il: *mut f64, il1: *mut f64, il2: *mut f64,
+            ptr: *mut u32, md: *mut i32, last: *mut f64 }
+const EDGES: usize = 10;
+
+impl To {
+    /// No row above yet at places i0..i1.
+    unsafe fn clear(&self, i0: usize, i1: usize) {
+        for a in [self.bin, self.h1, self.h2, self.ml, self.x, self.il, self.il1, self.il2] { std::slice::from_raw_parts_mut(a.add(i0), i1 - i0).fill(NEG); }
+        for a in [self.h1d, self.h2d] { std::slice::from_raw_parts_mut(a.add(i0), i1 - i0).fill(-1); }
+    }
+}
+
+/// A fill others may take tiles of.
+struct Wave<'a> {
+    t: &'a Tables, c: Columns, marks: Marks<'a>, em12: &'a [[f64; 128]], emx: &'a [[f64; 20]], emtop: &'a [f64],
+    ra: i64, rb: i64, fs: f64, skip_open: f64,
+    to: To, blocks: *mut Block, nb: usize,
+    tiles: usize, steps: usize, places: usize,
+    next: AtomicUsize,
+    /// per block, the tiles done
+    done: Vec<Counter>,
+    crew: Option<&'a Crew>,
+}
+/// On a cache line of its own.
+#[repr(align(64))]
+struct Counter(AtomicUsize);
+unsafe impl Sync for Wave<'_> {}
+
+impl Wave<'_> {
+    /// Take tiles until none is left.
+    #[target_feature(enable = "avx2")]
+    unsafe fn run(&self) {
+        loop {
+            let n = self.next.fetch_add(1, Ordering::Relaxed);
+            if n >= self.tiles { return; }
+            let t0 = n * TILE;
+            // the places this tile is the first to read; block 0 waits for the tile to the left, and so for its places
+            let i0 = if n == 0 { 0 } else { (t0 + PAD + AHEAD).min(self.places) };
+            let i1 = if n + 1 == self.tiles { self.places } else { (t0 + TILE + PAD + AHEAD).min(self.places) };
+            self.c.fill(self.t, &self.marks, i0, i1);
+            self.to.clear(i0, i1);
+            for b in 0..self.nb {
+                let mut spins = 0u32;
+                while self.done[b].0.load(Ordering::Acquire) < n {
+                    spins += 1;
+                    if spins < 200 { std::hint::spin_loop(); } else {
+                        if self.crew.is_some_and(|c| c.failed()) { panic!("another exonfill worker panicked"); }
+                        std::thread::yield_now();
+                    }
+                }
+                // block b runs three steps behind block b - 1
+                let (lo, hi) = (t0.saturating_sub(3 * b), (t0 + TILE).saturating_sub(3 * b).min(self.steps));
+                if lo < hi {
+                    tile(self.t, &self.c, self.to, &mut *self.blocks.add(b), self.em12, self.emx, self.emtop, b * L, lo, hi, self.ra, self.rb, self.fs, self.skip_open);
+                }
+                self.done[b].0.store(n + 1, Ordering::Release);
+            }
+        }
+    }
+    /// Every tile is done.
+    fn settle(&self) {
+        while self.done[self.nb - 1].0.load(Ordering::Acquire) < self.tiles {
+            if self.crew.is_some_and(|c| c.failed()) { panic!("another exonfill worker panicked"); }
+            std::thread::yield_now();
+        }
+    }
+}
+
+impl Share for Wave<'_> {
+    fn open(&self) -> bool { self.next.load(Ordering::Relaxed) + 1 < self.tiles }
+    fn help(&self, _: &mut Aligner) { unsafe { self.run() } }
+}
+
+/// Cells of a fill worth offering to idle workers.
+const SHARE_CELLS: usize = if cfg!(test) { 1 } else { 1_000_000 };
 
 /// One lane's open split-codon entries, and their best and worst.
 #[derive(Clone, Copy)]
@@ -100,10 +193,8 @@ pub(super) unsafe fn kernel(t: &Tables, ok: &[bool], in_gap: &[bool], wl: &[bool
     let d1 = d + 1;
     assert!(ok.len() == d1 && in_gap.len() == d1 && wl.len() == d1 && bar.len() == d1 && gapb.len() == d1 && t.codaa.len() == d1 && t.tb.len() == d1 && t.don.len() == d && t.acc.len() == d);
     assert!(p.ptr.len() >= (lp + 1) * d1 && p.md.len() >= (lp + 1) * d1 && p.last.len() >= d1);
-    let c = columns(t, ok, in_gap, wl, bar, gapb, ins_stop, t.em[0][RES_STOP]);
     let nc = d1 + 2 * PAD;
-    let f = || vec![NEG; nc];
-    let mut edge = Edge { bin: f(), h1: f(), h2: f(), h1d: vec![-1; nc], h2d: vec![-1; nc], ml: f(), x: f(), il: f(), il1: f(), il2: f() };
+    p.cols.grow((COLUMNS + EDGES) * nc, true);
     // per row, emissions regrouped by the acceptor-side bases: [x*4 + b] then 64 + [y*16 + c]; the best of all and of each group
     let mut em12 = vec![[0f64; 128]; lp];
     let mut emx = vec![[NEG; 20]; lp];
@@ -126,23 +217,30 @@ pub(super) unsafe fn kernel(t: &Tables, ok: &[bool], in_gap: &[bool], wl: &[bool
         open: [SHUT; 4], max1: [NEG; 4], max2: [NEG; 4], min1: [NEG; 4], min2: [NEG; 4],
     }).collect();
     let steps = d1 + L - 1;
-    let mut t0 = 0usize;
-    while t0 < steps + 3 * (nb - 1) {
-        for b in 0..nb {
-            // block b runs three steps behind block b - 1
-            let (lo, hi) = (t0.saturating_sub(3 * b), (t0 + TILE).saturating_sub(3 * b).min(steps));
-            if lo < hi { tile(t, &c, &mut edge, &mut blocks[b], &em12, &emx, &emtop, b * L, lo, hi, ra, rb, fs, skip_open, p); }
-        }
-        t0 += TILE;
+    let at = p.cols.as_mut_ptr();
+    let edge = |i: usize| at.add((COLUMNS + i) * nc);
+    let to = To {
+        bin: edge(0), h1: edge(1), h2: edge(2), ml: edge(3), x: edge(4), il: edge(5), il1: edge(6), il2: edge(7),
+        h1d: edge(8) as *mut i64, h2d: edge(9) as *mut i64, ptr: p.ptr.as_mut_ptr(), md: p.md.as_mut_ptr(), last: p.last.as_mut_ptr(),
+    };
+    let crew = p.crew.as_deref().filter(|_| (lp + 1) * d1 >= SHARE_CELLS);
+    let wave = Wave {
+        t, c: Columns::over(at, nc), marks: Marks { ok, in_gap, wl, bar, gapb, ins_stop, stop: t.em[0][RES_STOP] }, em12: &em12, emx: &emx, emtop: &emtop, ra, rb, fs, skip_open, to, blocks: blocks.as_mut_ptr(), nb,
+        tiles: (steps + 3 * (nb - 1)).div_ceil(TILE), steps, places: nc, next: AtomicUsize::new(0),
+        done: (0..nb).map(|_| Counter(AtomicUsize::new(0))).collect(), crew,
+    };
+    match crew {
+        Some(crew) => crew.offer(&wave, || { wave.run(); wave.settle(); }),
+        None => wave.run(),
     }
 }
 
-macro_rules! ld { ($v:expr, $i:expr) => { _mm256_loadu_pd($v.as_ptr().add($i)) } }
+macro_rules! ld { ($v:expr, $i:expr) => { _mm256_loadu_pd(($v as *const f64).add($i)) } }
 
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn tile(t: &Tables, c: &Columns, edge: &mut Edge, s: &mut Block, em12: &[[f64; 128]], emx: &[[f64; 20]], emtop: &[f64],
-               r0: usize, lo: usize, hi: usize, ra: i64, rb: i64, fs: f64, skip_open: f64, p: &mut SpliceWork) {
+unsafe fn tile(t: &Tables, c: &Columns, to: To, s: &mut Block, em12: &[[f64; 128]], emx: &[[f64; 20]], emtop: &[f64],
+               r0: usize, lo: usize, hi: usize, ra: i64, rb: i64, fs: f64, skip_open: f64) {
     let (lp, d) = (t.lp, t.d);
     let d1 = d + 1;
     let row = |j: usize| r0 + 3 - j;
@@ -188,23 +286,23 @@ unsafe fn tile(t: &Tables, c: &Columns, edge: &mut Edge, s: &mut Block, em12: &[
         let q59 = k3.wrapping_sub(SKIP_INTRON - 1) & 63;
         let codon = |at: usize, anc: __m256d| pick(anc, ld!(c.codon[1], at), ld!(c.codon[0], at));
         // node r+1's emission of the codon ending three columns on; node r's here is the lane above's of four steps ago
-        let aa = |j: usize| *em_row[j].add(*c.aa.get_unchecked(i + 3 + j) as usize);
+        let aa = |j: usize| *em_row[j].add(*c.aa.add(i + 3 + j) as usize);
         let em_next = _mm256_setr_pd(aa(0), aa(1), aa(2), aa(3));
         s.em[n] = em_next;
-        let em = up(s.em[n4], *em_up.add(*c.aa.get_unchecked(i3) as usize));
+        let em = up(s.em[n4], *em_up.add(*c.aa.add(i3) as usize));
         let cod = codon(i, anchor);
         let dk = ld!(c.don, i);
 
         // match: a whole codon, or one split by an intron
-        let b3 = up(s.bin[n4], *edge.bin.get_unchecked(i3 - 3));
+        let b3 = up(s.bin[n4], *to.bin.add(i3 - 3));
         let m1 = and(cod, gt(b3, hv));
         let mut best = pick(m1, add(b3, em), nv);
         let mut from = num(m1, 1);
-        let v = up(s.h1[n4], *edge.h1.get_unchecked(i3 - 3));
+        let v = up(s.h1[n4], *to.h1.add(i3 - 3));
         let m2 = gt(v, best);
         best = pick(m2, v, best);
         from = picki(m2, one(2), from);
-        let v = up(s.h2[n3], *edge.h2.get_unchecked(i3 - 2));
+        let v = up(s.h2[n3], *to.h2.add(i3 - 2));
         let m3 = gt(v, best);
         best = pick(m3, v, best);
         from = picki(m3, one(3), from);
@@ -213,14 +311,14 @@ unsafe fn tile(t: &Tables, c: &Columns, edge: &mut Edge, s: &mut Block, em12: &[
         let mut w = _mm256_slli_epi64::<{ B_M as i32 }>(_mm256_and_si256(_mm256_castpd_si256(live), from));
         let split = bits(and(live, or(m2, m3)));
         if split != 0 {
-            let dn = picki(m3, upi(s.h2d[n3], *edge.h2d.get_unchecked(i3 - 2)), upi(s.h1d[n4], *edge.h1d.get_unchecked(i3 - 3)));
+            let dn = picki(m3, upi(s.h2d[n3], *to.h2d.add(i3 - 2)), upi(s.h1d[n4], *to.h1d.add(i3 - 3)));
             let mut a = [0i64; 4];
             _mm256_storeu_si256(a.as_mut_ptr() as *mut __m256i, dn);
-            for j in first..4 { if split >> j & 1 == 1 { *p.md.get_unchecked_mut(row(j) * d1 + k3 + j - 3) = a[j] as i32; } }
+            for j in first..4 { if split >> j & 1 == 1 { *to.md.add(row(j) * d1 + k3 + j - 3) = a[j] as i32; } }
         }
         // skipped node
-        let vo = add(up(s.ml[n1], *edge.ml.get_unchecked(i3)), t_mx);
-        let ve = add(up(s.x[n1], *edge.x.get_unchecked(i3)), t_xx);
+        let vo = add(up(s.ml[n1], *to.ml.add(i3)), t_mx);
+        let ve = add(up(s.x[n1], *to.x.add(i3)), t_xx);
         let any = or(gt(vo, hv), gt(ve, hv));
         let ext = gt(ve, vo);
         let xk = pick(any, pick(ext, ve, vo), nv);
@@ -267,7 +365,7 @@ unsafe fn tile(t: &Tables, c: &Columns, edge: &mut Edge, s: &mut Block, em12: &[
         let v = add(s.e0[q59], sv);
         let m2 = and(skip, gt(v, ilk));
         ilk = pick(m2, v, ilk);
-        let v = up(s.il[n1], *edge.il.get_unchecked(i3));
+        let v = up(s.il[n1], *to.il.add(i3));
         let m3 = and(and(zone, below), and(gt(v, hv), gt(v, ilk)));
         ilk = pick(m3, v, ilk);
         w = _mm256_or_si256(w, _mm256_slli_epi64::<{ B_IL as i32 }>(picki(m3, one(3), picki(m2, one(2), num(m1, 1)))));
@@ -280,7 +378,7 @@ unsafe fn tile(t: &Tables, c: &Columns, edge: &mut Edge, s: &mut Block, em12: &[
             let v = add(ev, sv);
             let m2 = and(and(skip, gt(ev, hv)), gt(v, v0));
             v0 = pick(m2, v, v0);
-            let v = up(own, *edge.$st.get_unchecked(i3));
+            let v = up(own, *to.$st.add(i3));
             let m3 = and(and(zone, below), and(gt(v, hv), gt(v, v0)));
             v0 = pick(m3, v, v0);
             w = _mm256_or_si256(w, _mm256_slli_epi64::<{ $bit as i32 }>(picki(m3, one(3), picki(m2, one(2), num(m1, 1)))));
@@ -319,8 +417,8 @@ unsafe fn tile(t: &Tables, c: &Columns, edge: &mut Edge, s: &mut Block, em12: &[
         }
         let v1 = s.e1[q29];
         let v2 = s.e2[q29];
-        let n1m = bits(and(and(intron, gt(v1, hv)), gt(v1, ld!(s.min1, 0))));
-        let n2m = bits(and(and(intron, gt(v2, hv)), gt(v2, ld!(s.min2, 0))));
+        let n1m = bits(and(and(intron, gt(v1, hv)), gt(v1, ld!(s.min1.as_ptr(), 0))));
+        let n2m = bits(and(and(intron, gt(v2, hv)), gt(v2, ld!(s.min2.as_ptr(), 0))));
         if n1m | n2m != 0 {
             let (mut a1, mut a2) = ([0f64; 4], [0f64; 4]);
             _mm256_storeu_pd(a1.as_mut_ptr(), v1);
@@ -353,7 +451,7 @@ unsafe fn tile(t: &Tables, c: &Columns, edge: &mut Edge, s: &mut Block, em12: &[
         let shut2 = and(inner, pick(next_anchor, ld!(c.close2[1], i), ld!(c.close2[0], i)));
         let whole1 = pick(and(codon(i + 3, next_anchor), gt(bin, hv)), add(bin, em_next), nv);
         let whole2 = pick(and(codon(i + 2, next_anchor), gt(s.bin[n1], hv)), add(s.bin[n1], s.em[n1]), nv);
-        let (top1, top2) = (ld!(s.max1, 0), ld!(s.max2, 0));
+        let (top1, top2) = (ld!(s.max1.as_ptr(), 0), ld!(s.max2.as_ptr(), 0));
         let f1 = bits(and(and(shut1, gt(top1, hv)), gt(add(add(top1, ak0), top), whole1)));
         let f2 = bits(and(and(shut2, gt(top2, hv)), gt(add(add(top2, ak0), top), whole2)));
         let (mut h1, mut h2, mut h1d, mut h2d) = (nv, nv, one(-1), one(-1));
@@ -384,20 +482,20 @@ unsafe fn tile(t: &Tables, c: &Columns, edge: &mut Edge, s: &mut Block, em12: &[
         h2 = pick(m, v, h2); h2d = picki(m, one(-2), h2d);
 
         // keep: the block's past, the edge behind it, pointers
-        macro_rules! keep { ($($f:ident = $v:expr),*) => { $( s.$f[n] = $v; *edge.$f.get_unchecked_mut(i) = _mm256_cvtsd_f64($v); )* } }
+        macro_rules! keep { ($($f:ident = $v:expr),*) => { $( s.$f[n] = $v; *to.$f.add(i) = _mm256_cvtsd_f64($v); )* } }
         keep!(bin = bin, ml = ml, x = xk, il = ilk, il1 = il1k, il2 = il2k, h1 = h1, h2 = h2);
-        s.h1d[n] = h1d; *edge.h1d.get_unchecked_mut(i) = _mm256_extract_epi64::<0>(h1d);
-        s.h2d[n] = h2d; *edge.h2d.get_unchecked_mut(i) = _mm256_extract_epi64::<0>(h2d);
+        s.h1d[n] = h1d; *to.h1d.add(i) = _mm256_extract_epi64::<0>(h1d);
+        s.h2d[n] = h2d; *to.h2d.add(i) = _mm256_extract_epi64::<0>(h2d);
         s.y[n] = yk; s.bp[n] = bpv; s.ir[n] = irk;
         s.e0[q] = e0; s.e1[q] = e1; s.e2[q] = e2;
         let w = _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(w, pack));
         let mut wa = [0u32; 4];
         _mm_storeu_si128(wa.as_mut_ptr() as *mut __m128i, w);
         for j in first..4 {
-            if k3 + j >= 3 && k3 + j - 3 <= d { *p.ptr.get_unchecked_mut(row(j) * d1 + k3 + j - 3) = wa[j]; }
+            if k3 + j >= 3 && k3 + j - 3 <= d { *to.ptr.add(row(j) * d1 + k3 + j - 3) = wa[j]; }
         }
         if let Some(j) = last_lane {
-            if k3 + j >= 3 && k3 + j - 3 <= d { let mut a = [0f64; 4]; _mm256_storeu_pd(a.as_mut_ptr(), bin); p.last[k3 + j - 3] = a[j]; }
+            if k3 + j >= 3 && k3 + j - 3 <= d { let mut a = [0f64; 4]; _mm256_storeu_pd(a.as_mut_ptr(), bin); *to.last.add(k3 + j - 3) = a[j]; }
         }
     }
 }
@@ -412,7 +510,7 @@ mod tests {
         if !super::super::super::avx::available() { return; }
         let mut x = 0x9e3779b97f4a7c15u64;
         let mut rnd = move |n: u64| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x >> 11) % n };
-        let mut split = 0usize;
+        let (mut split, mut shared) = (0usize, 0usize);
         for round in 0..400 {
             let (lp, d) = (1 + rnd(40) as usize, 40 + rnd(if round % 20 == 0 { 6000 } else { 900 }) as usize);
             let coarse = round % 3 == 0; // round scores: many ties
@@ -449,7 +547,25 @@ mod tests {
                 if field(a.ptr[q], B_M, 2) > 1 { split += 1; assert_eq!(a.md[q], b.md[q], "round {round} donor at {q}"); }
             }
             assert!(a.last.iter().zip(&b.last).all(|(x, y)| x.to_bits() == y.to_bits()), "round {round} end scores");
+            // and with idle workers taking tiles, in buffers that held something else
+            if d < 1500 { continue; }
+            shared += 1;
+            let crew = Arc::new(Crew::new(4));
+            let mut e = SpliceWork { crew: Some(crew.clone()), ..Default::default() };
+            e.cols.grow((COLUMNS + EDGES) * (d + 1 + 2 * PAD), true);
+            e.cols.iter_mut().for_each(|v| *v = f64::MAX);
+            e.prepare((lp + 1) * (d + 1), d);
+            std::thread::scope(|sc| {
+                for _ in 0..3 { sc.spawn(|| crew.work(&mut Aligner::default(), |_| ())); }
+                crew.work(&mut Aligner::default(), |_| unsafe { kernel(&tab, &ok, &in_gap, &wl, &bar, &gap, ra, rb, -41.0, -20.0, stop > -100.0, &mut e) });
+            });
+            for q in 0..(lp + 1) * (d + 1) {
+                assert_eq!(a.ptr[q], e.ptr[q], "shared, round {round} lp {lp} d {d} row {} column {}", q / (d + 1), q % (d + 1));
+                if field(a.ptr[q], B_M, 2) > 1 { assert_eq!(a.md[q], e.md[q], "shared, round {round} donor at {q}"); }
+            }
+            assert!(a.last.iter().zip(&e.last).all(|(x, y)| x.to_bits() == y.to_bits()), "shared, round {round} end scores");
         }
         assert!(split > 10_000, "split codons read: {split}");
+        assert!(shared >= 10, "shared fills: {shared}");
     }
 }

@@ -157,23 +157,24 @@ fn rnd(x: f64) -> f64 {
 /// Donor score at p (the GT starts at p) and acceptor score at p (the AG ends
 /// at p) under acc. Columns off the sequence add nothing; N adds 0.
 pub fn splice_scores(b: &[u8], acc: &AccTable, ss5: &mut [f64], ss3: &mut [f64]) {
-    let d = b.len() as i64;
-    for p in 0..d {
+    let d = b.len();
+    // a fifth column for N
+    let don: [[f64; 5]; SS5.len()] = std::array::from_fn(|i| std::array::from_fn(|c| if c < 4 { lod(SS5[i][c]) } else { 0.0 }));
+    let acc: [[f64; 5]; SS3.len()] = std::array::from_fn(|i| std::array::from_fn(|c| if c < 4 { acc[i][c] } else { 0.0 }));
+    // the sites read bases p - BEFORE .. p + AFTER
+    const BEFORE: usize = SS3_LAST as usize;
+    const AFTER: usize = SS5.len() - 1 - SS5_AFTER as usize;
+    let score = |w: &[u8; BEFORE + AFTER + 1]| -> (f64, f64) {
         let (mut s5, mut s3) = (0.0, 0.0);
-        for (i, row) in SS5.iter().enumerate() {
-            let j = p - SS5_AFTER + i as i64;
-            if j >= 0 && j < d && b[j as usize] < 4 {
-                s5 += lod(row[b[j as usize] as usize]);
-            }
-        }
-        for (i, row) in acc.iter().enumerate() {
-            let j = p - SS3_LAST + i as i64;
-            if j >= 0 && j < d && b[j as usize] < 4 {
-                s3 += row[b[j as usize] as usize];
-            }
-        }
-        ss5[p as usize] = rnd(s5);
-        ss3[p as usize] = rnd(s3);
+        for (i, row) in don.iter().enumerate() { s5 += row[w[BEFORE - SS5_AFTER as usize + i].min(4) as usize]; }
+        for (i, row) in acc.iter().enumerate() { s3 += row[w[i].min(4) as usize]; }
+        (rnd(s5), rnd(s3))
+    };
+    for p in 0..d {
+        let r = if p >= BEFORE && p + AFTER < d { score(b[p - BEFORE..=p + AFTER].try_into().unwrap()) } else {
+            score(&std::array::from_fn(|i| if p + i >= BEFORE { b.get(p + i - BEFORE).copied().unwrap_or(4) } else { 4 }))
+        };
+        (ss5[p], ss3[p]) = r;
     }
 }
 
@@ -210,4 +211,30 @@ pub fn revcomp(s: &[u8]) -> Vec<u8> {
             _ => b'N',
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every score as the sum over the site's columns that lie on the sequence.
+    #[test]
+    fn splice_scores_add_up_the_columns() {
+        let mut x = 88172645463325252u64;
+        let mut rnd64 = || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x };
+        let mut acc = acceptor_default();
+        for row in acc.iter_mut() { for v in row.iter_mut() { *v += (rnd64() % 1000) as f64 / 777.0; } }
+        for d in [0usize, 1, 5, 13, 14, 18, 19, 20, 500] {
+            let b: Vec<u8> = (0..d).map(|_| (rnd64() % 41 / 10) as u8).collect();
+            let (mut a, mut c) = (vec![9.0; d], vec![9.0; d]);
+            splice_scores(&b, &acc, &mut a, &mut c);
+            let at = |j: i64| if j >= 0 && j < d as i64 && b[j as usize] < 4 { Some(b[j as usize] as usize) } else { None };
+            for p in 0..d as i64 {
+                let (mut s5, mut s3) = (0.0, 0.0);
+                for (i, row) in SS5.iter().enumerate() { if let Some(q) = at(p - SS5_AFTER + i as i64) { s5 += lod(row[q]); } }
+                for (i, row) in acc.iter().enumerate() { if let Some(q) = at(p - SS3_LAST + i as i64) { s3 += row[q]; } }
+                assert_eq!((a[p as usize].to_bits(), c[p as usize].to_bits()), (rnd(s5).to_bits(), rnd(s3).to_bits()), "length {d} position {p}");
+            }
+        }
+    }
 }

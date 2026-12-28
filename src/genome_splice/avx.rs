@@ -6,6 +6,7 @@
 
 #![allow(clippy::missing_safety_doc)]
 use super::align::{AlnHit, Profile};
+use super::pages::Pages;
 use std::arch::x86_64::*;
 
 const MOVE: usize = 0;
@@ -176,7 +177,7 @@ impl OProfile {
 /// Full DP storage, rows 0..=L.
 #[derive(Default)]
 pub struct Omx {
-    dp: Vec<__m256>,
+    dp: Pages<__m256>,
     xmx: Vec<f32>,
     totscale: f64,
     has_own_scales: bool,
@@ -189,7 +190,8 @@ impl Omx {
     /// dp rows and special-state rows apart: a rolling Forward keeps two dp rows
     fn grow2(&mut self, rows: usize, xrows: usize, q: usize) {
         let n = rows * q * 3;
-        if self.dp.len() < n { self.dp.resize(n, unsafe { _mm256_setzero_ps() }); }
+        // a row is written before it is read
+        self.dp.grow(n, true);
         if self.xmx.len() < xrows * NX { self.xmx.resize(xrows * NX, 0.0); }
     }
 }
@@ -208,7 +210,7 @@ const KEEP_BYTES: usize = 32 << 20;
 impl AvxDp {
     pub fn trim(&mut self) {
         for ox in [&mut self.fwd, &mut self.bck] {
-            if ox.dp.capacity() * std::mem::size_of::<__m256>() > KEEP_BYTES { ox.dp = Vec::new(); }
+            if ox.dp.bytes() > KEEP_BYTES { ox.dp = Pages::default(); }
         }
     }
 }
@@ -425,8 +427,12 @@ unsafe fn backward(dsq: &[u8], om: &OProfile, xf: &Xf, fwd: &mut Omx, bck: &mut 
             dpv = dp[pc + q * 3 + XD];
             dp[pc + q * 3 + XM] = _mm256_add_ps(dp[pc + q * 3 + XM], xev);
         }
+        // every D here is at least xe and the carry only shrinks (transitions are at most 1): once it is under a quarter
+        // of the last bit of xe, adding it changes nothing
+        let least = _mm256_set1_ps(xe * (1.0 / 67108864.0));
         for _ in 1..8 {
             dcv = leftshiftz(dcv);
+            if _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_NLT_UQ>(dcv, least)) == 0 { break; }
             let mut tp3 = 8 * q_ - 1;
             for q in (0..q_).rev() {
                 dcv = _mm256_mul_ps(dcv, t[tp3]); tp3 = tp3.wrapping_sub(1);
@@ -540,12 +546,17 @@ unsafe fn decode_optacc(l: usize, om: &OProfile, xf: &Xf, fwd: &mut Omx, bck: &m
             ox.dp[pc + q * 3 + XD] = _mm256_max_ps(dcv, ox.dp[pc + q * 3 + XD]);
             dcv = _mm256_and_ps(gt(t[dd0 + q]), ox.dp[pc + q * 3 + XD]);
         }
+        // a pass that raises nothing ends it: what it carries on is no more than what an earlier pass carried the same way
         for _ in 1..8 {
             dcv = rs(dcv);
+            let mut up = zerov;
             for q in 0..q_ {
-                ox.dp[pc + q * 3 + XD] = _mm256_max_ps(dcv, ox.dp[pc + q * 3 + XD]);
+                let d = ox.dp[pc + q * 3 + XD];
+                up = _mm256_or_ps(up, _mm256_cmp_ps::<_CMP_NLE_UQ>(dcv, d));
+                ox.dp[pc + q * 3 + XD] = _mm256_max_ps(dcv, d);
                 dcv = _mm256_and_ps(gt(t[dd0 + q]), dcv);
             }
+            if _mm256_movemask_ps(up) == 0 { break; }
         }
         for q in 0..q_ { xev = _mm256_max_ps(xev, ox.dp[pc + q * 3 + XD]); }
         ox.xmx[xr + SE] = hmax(xev);

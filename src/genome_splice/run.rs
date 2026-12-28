@@ -4,6 +4,7 @@
 //! .pseudo.tsv, .gff3) plus .acceptor.tsv, .cut.tsv and .rebase.tsv, genomic 1-based coordinates.
 
 use super::chain::{add_exon, module_block, Window, sibling_mask, sort_exons, SRC_ALT, SRC_CUT, SRC_INPUT, SRC_LEAD, SRC_ORF, SRC_SIBFILL, SRC_TAIL, chain_junctions, chain_windows, load_genome, read_chains, write_chains, Chain, ChainExon, ChainOpts, GAP, KIND_NAME, SRC_NAME, SRC_SPLICE};
+use super::crew::Crew;
 use super::hmm::{read_hmms, Hmm};
 use super::junction::{junction, junction_multi, Junction, JxStatus};
 use super::sites::{acceptor_default, base, code, learn_acceptor, revcomp, site_scores, splice_scores, translate, AccTable, Code, SS3_LAST};
@@ -21,24 +22,33 @@ use pyo3::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+/// a lone job of at least this cost (nt, or nt x nodes) is worth starting the other workers for
+const LONG_JOB: i64 = 20_000;
 
 /// Map f over 0..n on `threads` workers (each with its own aligner), costliest first; results in index order.
+/// A worker with no job left helps with the long ones still running (see crew).
 fn par_map<T: Send, C: Fn(usize) -> i64, F: Fn(usize, &mut Aligner) -> T + Sync>(n: usize, threads: usize, cost: C, f: F) -> Vec<T> {
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(cost(i)));
     let next = AtomicUsize::new(0);
     let mut parts: Vec<Vec<(usize, T)>> = Vec::new();
+    // one worker per thread even for fewer jobs, as they may be long ones
+    let workers = if n < 2 && order.first().is_none_or(|&i| cost(i) < LONG_JOB) { n.max(1) } else { threads.max(1) };
+    let crew = Arc::new(Crew::new(workers));
     std::thread::scope(|sc| {
-        let hs: Vec<_> = (0..threads.max(1).min(n.max(1)))
+        let hs: Vec<_> = (0..workers)
             .map(|_| sc.spawn(|| {
                 let mut al = Aligner::default();
+                al.sw.crew = (workers > 1).then(|| crew.clone());
                 let mut got = Vec::new();
-                loop {
+                crew.work(&mut al, |al| loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     if i >= n { break; }
                     let i = order[i];
-                    got.push((i, f(i, &mut al)));
-                }
+                    got.push((i, f(i, al)));
+                });
                 got
             }))
             .collect();

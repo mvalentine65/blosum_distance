@@ -103,6 +103,23 @@ fn test_others_looks_for_a_missing_beginning_only_up_to_the_module_before() {
 }
 
 #[test]
+fn test_others_most_modules_may_lack_their_small_last_exon() {
+    // Cryptopygus Dscam1 exon 9: the search leaves out most modules' last exon (19 residues), so most rows end at 689 and only
+    // some reach the shared exon at 709; each row still looks for its own last exon before the next module
+    let whole = |i: i64| ex(16677000 + 1000 * i, 16677290 + 1000 * i, 613, 708);
+    let cut = |i: i64| ex(16677000 + 1000 * i, 16677230 + 1000 * i, 613, 689);
+    let r = |i: usize, x: ChainExon| row(&format!("#0_{i}"), b'+', vec![e(P), x, e(N)]);
+    let cs: Vec<Chain> = (0..10).map(|i| r(i, if i < 4 { whole(i as i64) } else { cut(i as i64) })).collect();
+    let w = others(&cs);
+    assert!(w.iter().filter(|w| !w.is_empty()).count() == cs.len(), "{w:?}");
+    assert!(w[4].contains(&(16682000, N.0 - 1 - EDGE)), "{:?}", w[4]);
+    // with fewer whole modules than an array needs, the missing piece may be an exon all of them share
+    let mut few = cs.clone();
+    few[0].ex[1] = cut(0);
+    assert!(others(&few)[4].iter().all(|x| x.1 < N.0 - 1 - EDGE), "{:?}", others(&few)[4]);
+}
+
+#[test]
 fn test_others_needs_an_array() {
     // alternative first exons (nothing shared before them) and a pair of alternatives are left alone
     let first: Vec<Chain> = (0..5).map(|i| row(&format!("a{i}"), b'+', vec![ex(1000 * (i + 1), 1000 * (i + 1) + 200, 12, 80), ex(9000, 9200, 300, 360)])).collect();

@@ -27,7 +27,8 @@ pub struct Array {
 
 /// Per row, the stretches of the genome that belong to the other modules of its arrays: from where the next module begins
 /// to the shared exon after the array, and from the shared exon before it to the end of the module before. Only on a side
-/// where the modules' own nodes reach the shared exon: else the rows may lack an exon all modules share, and nothing is closed.
+/// where the modules' own nodes reach the shared exon, be it most of them or as many as an array needs (the rest lack their
+/// own last or first exon): else the rows may lack an exon all modules share, and nothing is closed.
 /// An exon several modules hold is no module's own. The shared exon's own splice site stays open (EDGE).
 pub fn others(cs: &[Chain]) -> Vec<Vec<(i64, i64)>> {
     let mut out = vec![Vec::new(); cs.len()];
@@ -46,11 +47,18 @@ pub fn others(cs: &[Chain]) -> Vec<Vec<(i64, i64)>> {
             let plus = cs[v[0]].strand == b'+';
             let Some(k1) = mode(a.parts.iter().map(|p| p.ex[0].k1)) else { continue };
             let Some(k2) = mode(a.parts.iter().map(|p| p.ex[p.ex.len() - 1].k2)) else { continue };
+            // small exons are often missing from most rows: the usual node is then not where a whole module begins or ends
+            let near = |x: i64, y: i64| (x - y).abs() <= SLACK;
+            let meets = |y: i64, at: fn(&Part) -> i64| a.parts.iter().filter(|p| near(at(p), y)).count() >= MIN_PARTS;
+            let (b1, b2) = (a.first.k2 + 1, a.last.k1 - 1);
+            let to_first = b1 >= k1 - SLACK || meets(b1, |p| p.ex[0].k1);
+            let to_last = b2 <= k2 + SLACK || meets(b2, |p| p.ex[p.ex.len() - 1].k2);
             // modules that fill the same nodes; without enough of them the rows are paralogs, not one gene's alternatives
-            let full = a.parts.iter().filter(|p| (p.ex[0].k1 - k1).abs() <= SLACK && (p.ex[p.ex.len() - 1].k2 - k2).abs() <= SLACK).count();
+            let full = a.parts.iter().filter(|p| {
+                let (q1, q2) = (p.ex[0].k1, p.ex[p.ex.len() - 1].k2);
+                (near(q1, k1) || to_first && near(q1, b1)) && (near(q2, k2) || to_last && near(q2, b2))
+            }).count();
             if full < MIN_PARTS || 2 * full < a.parts.len() { continue; }
-            let (n1, n2) = (k1, k2);
-            let (to_first, to_last) = (a.first.k2 + 1 >= n1 - SLACK, a.last.k1 - 1 <= n2 + SLACK);
             // walking the gene, positions rise on '+': flip '-' so one rule serves both
             let f = |x: &ChainExon| if plus { (x.start, x.end) } else { (-x.end, -x.start) };
             let (p, n) = (f(&a.first).1 + 1, f(&a.last).0 - 1);

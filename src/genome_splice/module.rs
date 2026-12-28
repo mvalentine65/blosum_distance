@@ -264,7 +264,7 @@ fn search(al: &mut Aligner, hmm: &Hmm, strand: u8, x: &ChainExon, xlen: usize, x
                                  g.prefix, g.exon_bits, fwd / g.exon_bits, kept as u8);
                 if !kept { continue; }
             }
-            out.push((ChainExon { start: gs, end: ge, k1: kf, k2: kl, src: SRC_ALT, codon: 0, bits: 0.0, run: false, owes: false }, margin));
+            out.push((ChainExon { start: gs, end: ge, k1: kf, k2: kl, src: SRC_ALT, codon: 0, bits: 0.0, run: false, owes: false, five: 0 }, margin));
         }
     }
 }
@@ -400,7 +400,7 @@ pub fn seq_copy(code: Code, strand: u8, x: &ChainExon, sc: &[u8], lo: i64, hi: i
     if ratio < size || margin < SEQ_MIN_MARGIN || (margin as f32) / (hit.len() as f32) < SEQ_MIN_DENSITY { return None; }
     let (o1, o2) = (f as i64 + 3 * ts as i64, f as i64 + 3 * te as i64 + 2);
     let (gs, ge) = if strand == b'-' { (hi - o2, hi - o1) } else { (lo + o1, lo + o2) };
-    Some((ChainExon { start: gs, end: ge, k1: x.k1, k2: x.k2, src: SRC_SIBFILL, codon: 0, bits: 0.0, run: false, owes: false }, margin as f32))
+    Some((ChainExon { start: gs, end: ge, k1: x.k1, k2: x.k2, src: SRC_SIBFILL, codon: 0, bits: 0.0, run: false, owes: false, five: 0 }, margin as f32))
 }
 
 #[cfg(test)]

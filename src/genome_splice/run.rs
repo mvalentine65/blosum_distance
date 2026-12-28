@@ -29,7 +29,7 @@ const LONG_JOB: i64 = 20_000;
 
 /// Map f over 0..n on `threads` workers (each with its own aligner), costliest first; results in index order.
 /// A worker with no job left helps with the long ones still running (see crew).
-fn par_map<T: Send, C: Fn(usize) -> i64, F: Fn(usize, &mut Aligner) -> T + Sync>(n: usize, threads: usize, cost: C, f: F) -> Vec<T> {
+pub(super) fn par_map<T: Send, C: Fn(usize) -> i64, F: Fn(usize, &mut Aligner) -> T + Sync>(n: usize, threads: usize, cost: C, f: F) -> Vec<T> {
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(cost(i)));
     let next = AtomicUsize::new(0);
@@ -474,8 +474,8 @@ fn cut_read_through(cs: &mut [Chain], models: &[Hmm], mid: &HashMap<String, usiz
             // genomic low and high piece; the coding-first one takes ka
             let (kl, kh) = if c.strand == b'-' { (kb, ka) } else { (ka, kb) };
             let low = keep_low(c.strand, e.start, e.end, lo, hi);
-            ex.push(ChainExon { start: e.start, end: lo - 1, k1: kl.0, k2: kl.1, src: if low { SRC_INPUT } else { SRC_CUT }, codon: e.codon, bits: 0.0, run: false, owes: false });
-            ex.push(ChainExon { start: hi + 1, end: e.end, k1: kh.0, k2: kh.1, src: if low { SRC_CUT } else { SRC_INPUT }, codon: e.codon, bits: 0.0, run: false, owes: false });
+            ex.push(ChainExon { start: e.start, end: lo - 1, k1: kl.0, k2: kl.1, src: if low { SRC_INPUT } else { SRC_CUT }, codon: e.codon, bits: 0.0, run: false, owes: false, five: 0 });
+            ex.push(ChainExon { start: hi + 1, end: e.end, k1: kh.0, k2: kh.1, src: if low { SRC_CUT } else { SRC_INPUT }, codon: e.codon, bits: 0.0, run: false, owes: false, five: 0 });
         }
         c.ex = ex;
         sort_exons(&mut c.ex);
@@ -971,7 +971,7 @@ fn fill_gap(al: &mut Aligner, hid: usize, hmm: &Hmm, o: &Opts, c: &Chain, a: &Ch
         let _ = writeln!(wo.exons, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", c.gene, c.scaffold, st,
                          jid, i, role, p.min(q), p.max(q), ac, dn, asite, dsite, x.phase, x.nmatch, x.kf, x.kl, kept as i32);
         if kept && i > 0 && i < n - 1 && take[i - 1] {
-            wo.pend.push((ci, ChainExon { start: p.min(q), end: p.max(q), k1: x.kf, k2: x.kl, src: SRC_SPLICE, codon: 0, bits: 0.0, run: false, owes: false }, GAP));
+            wo.pend.push((ci, ChainExon { start: p.min(q), end: p.max(q), k1: x.kf, k2: x.kl, src: SRC_SPLICE, codon: 0, bits: 0.0, run: false, owes: false, five: 0 }, GAP));
         }
     }
     res.nfs == 0 && res.nstop == 0 && res.nnonc == 0 && (n == 1 || (n == 2 && res.exons[1].kf - res.exons[0].kl <= 1))
@@ -1096,6 +1096,7 @@ struct JxOut {
 fn lead_junction(c: &Chain, a: &ChainExon, b: &ChainExon, sc: &[u8]) -> JxOut {
     let plus = c.strand == b'+';
     let (don_g, acc_g) = if plus { (a.end, b.start) } else { (a.start, b.end) };
+    let acc_g = if a.five != 0 { a.five } else { acc_g };
     let on = |p: i64| -> u8 {
         let x = sc[(p - 1) as usize].to_ascii_uppercase();
         if plus { x } else { match x { b'A' => b'T', b'T' => b'A', b'C' => b'G', b'G' => b'C', _ => b'N' } }
@@ -1799,16 +1800,21 @@ pub fn run(models_path: &str, chains_path: &str, genome_src: GenomeSrc, prefix: 
         }
     }
     lap("add_alternatives");
+    let mut starts: HashMap<String, i64> = HashMap::new();
     if do_refine && o.lead {
         // the refined first exons say which rows open on an acceptor; their junctions stay cached
         let (r, _) = refine_all(&models, &mid, o, &cs, &genome, true, false, &mut cache, None, None);
-        let s = add_lead_exons(&mut cs, &r, &genome, o.prm.code, &o.prm.acc);
-        out.buf("lead").push_str("# gene scaffold strand start end donor acceptor intron\n");
+        let refs = super::ref_lead::read_refs(&format!("{chains_path}.refs"));
+        let (s, at) = add_lead_exons(&mut cs, &r, &genome, o.prm.code, &o.prm.acc, &refs, o.threads);
+        out.buf("lead").push_str("# gene scaffold strand start end donor acceptor intron margin(references) bits identity\n");
+        starts = at;
         out.buf("lead").push_str(&s);
     }
     lap("lead exons");
     let (mut rf, ps) = if do_refine || do_pseudo {
-        let (r, p) = refine_all(&models, &mid, o, &cs, &genome, do_refine, do_pseudo, &mut cache, Some(&mut out), None);
+        let (mut r, p) = refine_all(&models, &mid, o, &cs, &genome, do_refine, do_pseudo, &mut cache, Some(&mut out), None);
+        // starts the references chose inside a first exon
+        for (i, c) in cs.iter().enumerate() { if let Some(&g) = starts.get(&c.gene) { r.ex[i][0].start_g = g; } }
         (Some(r), Some(p))
     } else { (None, None) };
     lap("final refine + pseudo");
@@ -2221,7 +2227,7 @@ fn frame_rescue(cs: &mut [Chain], models: &[Hmm], mid: &HashMap<String, usize>, 
                     k1 = k1.max(prev.0 + 1).min(next.0 - left).max(prev.0 + 1);
                     k2 = k2.max(prev.1 + 1).min(next.1 - left).max(prev.1 + 1).max(k1);
                     prev = (k1, k2);
-                    ex.push(ChainExon { start: x.0, end: x.1, k1, k2, src: SRC_SPLICE, codon: 0, bits: 0.0, run: false, owes: false });
+                    ex.push(ChainExon { start: x.0, end: x.1, k1, k2, src: SRC_SPLICE, codon: 0, bits: 0.0, run: false, owes: false, five: 0 });
                 }
                 // the checked splice sites for the new junctions, so refine uses them instead of realigning: exon j's donor and exon j+1's
                 // acceptor as refine found them on its path, the added exons' own ends between; each added exon gets its first codon

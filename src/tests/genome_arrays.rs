@@ -5,7 +5,7 @@ use super::*;
 use super::super::chain::{chain_windows, ChainOpts, GAP, SRC_INPUT, SRC_SPLICE};
 
 fn ex(start: i64, end: i64, k1: i64, k2: i64) -> ChainExon {
-    ChainExon { start, end, k1, k2, src: SRC_INPUT, codon: 0, bits: 0.0, run: false, owes: false }
+    ChainExon { start, end, k1, k2, src: SRC_INPUT, codon: 0, bits: 0.0, run: false, owes: false, five: 0 }
 }
 
 fn row(gene: &str, strand: u8, ex: Vec<ChainExon>) -> Chain {

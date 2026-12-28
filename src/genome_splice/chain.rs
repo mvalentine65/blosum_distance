@@ -42,6 +42,8 @@ pub struct ChainExon {
     pub run: bool,
     /// an ORF piece that stays only if it pays for its intron (gate::owes_intron)
     pub owes: bool,
+    /// a lead exon: the 5' base of the next exon, where its references move it; 0: as the exon stands
+    pub five: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -98,7 +100,7 @@ pub fn read_chains(path: &str) -> Result<Vec<Chain>, String> {
                 chains[i].ex.push(ChainExon {
                     start: f[2].parse().unwrap_or(0), end: f[3].parse().unwrap_or(0),
                     k1: f[4].parse().unwrap_or(0), k2: f[5].parse().unwrap_or(0), src: SRC_INPUT,
-                    codon: f.get(6).and_then(|x| x.parse().ok()).unwrap_or(0), bits: 0.0, run: false, owes: false,
+                    codon: f.get(6).and_then(|x| x.parse().ok()).unwrap_or(0), bits: 0.0, run: false, owes: false, five: 0,
                 });
             }
         }

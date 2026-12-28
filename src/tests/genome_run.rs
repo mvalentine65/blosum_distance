@@ -4,7 +4,7 @@
 use super::*;
 
 fn ex(start: i64, end: i64, k1: i64, k2: i64, src: u8) -> ChainExon {
-    ChainExon { start, end, k1, k2, src, codon: 0, bits: 0.0, run: false, owes: false }
+    ChainExon { start, end, k1, k2, src, codon: 0, bits: 0.0, run: false, owes: false, five: 0 }
 }
 
 fn row(gene: &str, ex: Vec<ChainExon>) -> Chain {
@@ -157,7 +157,7 @@ fn test_a_stop_inside_a_hit_is_kept_only_with_model_residues_past_it() {
     sc.extend(codons(&PEP[31..50]));
     sc.extend(std::iter::repeat_n(b'C', 300));
     sc.extend(codons(&PEP[50..]));
-    let ex = |start: i64, end: i64, k1: i64, k2: i64, src: u8| ChainExon { start, end, k1, k2, src, codon: start, bits: 0.0, run: false, owes: false };
+    let ex = |start: i64, end: i64, k1: i64, k2: i64, src: u8| ChainExon { start, end, k1, k2, src, codon: start, bits: 0.0, run: false, owes: false, five: 0 };
     let a = ex(1, 150, 1, 50, SRC_INPUT);
     let b = ex(451, 495, 51, 65, SRC_ORF);
     let c = Chain { gene: "straw#0".into(), model: "straw".into(), scaffold: "s".into(), strand: b'+', klo: 1, khi: 65,
@@ -244,7 +244,7 @@ fn test_adjacent_short_gap_exons_go_in_together_or_not_at_all() {
 
 #[test]
 fn test_refine_band_cut_walls_only_a_long_gap_with_no_node_missing() {
-    let ex = |start: i64, end: i64, k1: i64, k2: i64| ChainExon { start, end, k1, k2, src: SRC_INPUT, codon: 0, bits: 0.0, run: false, owes: false };
+    let ex = |start: i64, end: i64, k1: i64, k2: i64| ChainExon { start, end, k1, k2, src: SRC_INPUT, codon: 0, bits: 0.0, run: false, owes: false, five: 0 };
     let (a, b) = (ex(1000, 1100, 1, 34), ex(20000, 20100, 35, 68));
     assert_eq!(refine_band_cut(&a, &b, 1101, 19999, 1000), Some((2101, 18999)));
     assert_eq!(refine_band_cut(&b, &a, 1101, 19999, 1000), Some((2101, 18999)));

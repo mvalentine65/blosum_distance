@@ -19,7 +19,7 @@ fn back(p: &[u8]) -> Vec<u8> {
 }
 
 fn exon(start: i64, end: i64) -> ChainExon {
-    ChainExon { start, end, k1: 297, k2: 345, src: 0, codon: 0, bits: 0.0, run: false, owes: false }
+    ChainExon { start, end, k1: 297, k2: 345, src: 0, codon: 0, bits: 0.0, run: false, owes: false, five: 0 }
 }
 
 #[test]

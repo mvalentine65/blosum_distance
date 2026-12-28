@@ -8,7 +8,7 @@ use super::crew::Crew;
 use super::hmm::{read_hmms, Hmm};
 use super::junction::{junction, junction_multi, Junction, JxStatus};
 use super::sites::{acceptor_default, base, code, learn_acceptor, revcomp, site_scores, splice_scores, translate, AccTable, Code, SS3_LAST};
-use super::module::{alternatives, copies, seq_copy, TAIL_DEBUG};
+use super::module::{alt_row, alternatives, AltRow, copies, seq_copy, TAIL_DEBUG};
 use super::orf::{exon_is_repeat, orf_window, translate_frame, Aligner, OrfCache, OrfOpts};
 use super::lead::add_lead_exons;
 use super::pseudo::Pseudo;
@@ -1385,39 +1385,51 @@ fn alt_keep(cs: &[Chain], es: &[Vec<ExonScore>], o: &Opts) -> (Vec<bool>, String
 
 /// Adds the alternative chains; returns the stop gate's log (alt_scores).
 fn add_alternatives(cs: &mut Vec<Chain>, models: &[Hmm], mid: &HashMap<String, usize>, genome: &HashMap<String, Vec<u8>>, o: &Opts) -> String {
-    let mut seen: HashMap<String, usize> = HashMap::new();
     let mut todo: Vec<(usize, usize)> = Vec::new();
+    // rows of one array share exons: an exon is searched for once for all of them
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut at: HashMap<(usize, &str, u8, [i64; 4]), usize> = HashMap::new();
     for (ci, c) in cs.iter().enumerate() {
-        if c.passive || c.imx || c.alt_of.is_some() || !mid.contains_key(&c.model) || !genome.contains_key(&c.scaffold) { continue; }
+        if c.passive || c.imx || c.alt_of.is_some() || !genome.contains_key(&c.scaffold) { continue; }
+        let Some(&hid) = mid.get(&c.model) else { continue };
         for j in 1..c.ex.len().saturating_sub(1) {
-            let (p, x, n) = (c.ex[j - 1], c.ex[j], c.ex[j + 1]);
-            let key = format!("{}|{}|{}|{}|{}|{}|{}|{}|{}|{}", c.model, c.scaffold, c.strand as char, p.start, p.end, x.start, x.end, n.start, n.end, ci);
-            if seen.insert(key, todo.len()).is_none() { todo.push((ci, j)); }
+            let x = &c.ex[j];
+            let g = *at.entry((hid, &c.scaffold, c.strand, [x.start, x.end, x.k1, x.k2])).or_insert_with(|| { groups.push(Vec::new()); groups.len() - 1 });
+            groups[g].push(todo.len());
+            todo.push((ci, j));
         }
     }
+    drop(at);
     let trio_cost = |t: usize| {
         let (ci, j) = todo[t];
         let (p, n) = (&cs[ci].ex[j - 1], &cs[ci].ex[j + 1]);
         p.end.max(n.end) - p.start.min(n.start) + 1
     };
-    let found: Vec<(Vec<ChainExon>, String)> = par_map(todo.len(), o.threads, trio_cost, |t, al| {
-        let (ci, j) = todo[t];
-        let c = &cs[ci];
-        let hid = mid[&c.model];
+    let done: Vec<Vec<(Vec<ChainExon>, String)>> = par_map(groups.len(), o.threads, |g| groups[g].iter().map(|&t| trio_cost(t)).max().unwrap_or(0), |g, al| {
         // with the refined test the hit only passes a loose gate here
         let (size, large) = if o.alt_refined { (ALT_LOOSE_SIZE, 0.0) } else { (o.alt_size, o.alt_nodes_large) };
-        // other modules in either intron (siblings sharing p cover n, siblings sharing n cover p) end its scan
-        let (p, x, n) = (&c.ex[j - 1], &c.ex[j], &c.ex[j + 1]);
-        let gap = |u: &ChainExon, v: &ChainExon| (u.end.min(v.end) + 1, u.start.max(v.start) - 1);
-        let stop = if o.chain.siblings {
-            let ((ps, pe), (ns, ne)) = (gap(p, x), gap(x, n));
-            [module_block(cs, ci, p, ps, pe, |y| y.k2 >= n.k1), module_block(cs, ci, n, ns, ne, |y| y.k1 <= p.k2)]
-        } else { [None, None] };
-        let mut log = String::new();
-        let alts = alternatives(al, hid, &models[hid], o.prm.code, c, j, &genome[&c.scaffold], size, large, stop,
-                                o.alt_score_ratio as f32, o.alt_min_exon_bits as f32, &mut log);
-        (alts, log)
+        let rows: Vec<AltRow> = groups[g].iter().map(|&t| {
+            let (ci, j) = todo[t];
+            let c = &cs[ci];
+            // other modules in either intron (siblings sharing p cover n, siblings sharing n cover p) end its scan
+            let (p, x, n) = (&c.ex[j - 1], &c.ex[j], &c.ex[j + 1]);
+            let gap = |u: &ChainExon, v: &ChainExon| (u.end.min(v.end) + 1, u.start.max(v.start) - 1);
+            let stop = if o.chain.siblings {
+                let ((ps, pe), (ns, ne)) = (gap(p, x), gap(x, n));
+                [module_block(cs, ci, p, ps, pe, |y| y.k2 >= n.k1), module_block(cs, ci, n, ns, ne, |y| y.k1 <= p.k2)]
+            } else { [None, None] };
+            alt_row(c, j, stop)
+        }).collect();
+        let (ci, j) = todo[groups[g][0]];
+        let c = &cs[ci];
+        let hid = mid[&c.model];
+        alternatives(al, hid, &models[hid], o.prm.code, &c.ex[j], c.strand, &rows, &genome[&c.scaffold], size, large,
+                     o.alt_score_ratio as f32, o.alt_min_exon_bits as f32)
     });
+    let mut found: Vec<(Vec<ChainExon>, String)> = vec![Default::default(); todo.len()];
+    for (g, res) in groups.iter().zip(done) {
+        for (&t, r) in g.iter().zip(res) { found[t] = r; }
+    }
     let mut log = String::from("# gene scaffold strand exon_start exon_end start end stops bits exon_bits ratio kept (hits; refined exons dropped for stops are listed as refined_stop)\n");
     let mut taken: HashMap<(String, u8), Vec<(i64, i64)>> = HashMap::new();
     for c in cs.iter().filter(|c| !c.passive) {

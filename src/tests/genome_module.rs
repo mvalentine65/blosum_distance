@@ -82,7 +82,7 @@ fn model(pep: &[u8]) -> Hmm {
         s += &format!("{:7} {} {}\n          {}\n          {}\n", k + 1, row(Some(r)), k + 1, row(None), tr(k + 1 == pep.len()));
     }
     s += "//\n";
-    let path = std::env::temp_dir().join(format!("module_test_{}.hmm", std::process::id()));
+    let path = std::env::temp_dir().join(format!("module_test_{}_{:?}.hmm", std::process::id(), std::thread::current().id()));
     std::fs::write(&path, s).unwrap();
     let h = crate::genome_splice::hmm::read_hmms(path.to_str().unwrap(), 1).unwrap().remove(0);
     let _ = std::fs::remove_file(&path);
@@ -121,5 +121,58 @@ fn copies_are_the_same_when_idle_workers_take_stretches() {
             got
         });
         assert_eq!(alone, shared);
+    }
+}
+
+#[test]
+fn rows_that_share_an_exon_find_what_each_finds_alone() {
+    // worn copies of an exon every 3 kb or so on both sides of it; the rows' introns end at different places, some inside a copy
+    let mut x = 11u64;
+    let mut rnd = move |n: u64| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x >> 11) % n };
+    let hmm = model(AF);
+    let mut sc: Vec<u8> = Vec::new();
+    let mut at = 0;
+    for i in 0..9 {
+        for _ in 0..2500 + rnd(1000) { sc.push(b"ACGT"[rnd(4) as usize]); }
+        let mut p = AF.to_vec();
+        if i == 4 { at = sc.len() as i64 + 1; } else { for r in p.iter_mut() { if rnd(20) < 8 { *r = b"ACDEFGHIKLMNPQRSTVWY"[rnd(20) as usize]; } } }
+        sc.extend(back(&p));
+    }
+    for _ in 0..2500 { sc.push(b"ACGT"[rnd(4) as usize]); }
+    let g = code(1).unwrap();
+    let n = sc.len() as i64;
+    let len = 3 * AF.len() as i64;
+    for strand in [b'+', b'-'] {
+        let (sc, start) = if strand == b'+' { (sc.clone(), at) } else { (revcomp(&sc), n - (at + len - 1) + 1) };
+        let e = ChainExon { k1: 1, k2: AF.len() as i64, ..exon(start, start + len - 1) };
+        let mut rows = Vec::new();
+        for i in 0..20 {
+            let left = (1 + rnd(start as u64 - 40) as i64, start - 1);
+            let right = (e.end + 1, e.end + 40 + rnd((n - e.end - 40) as u64) as i64);
+            // the first row reads everything, the second next to nothing
+            let (left, right) = match i { 0 => ((1, start - 1), (e.end + 1, n)), 1 => ((start - 300, start - 1), (e.end + 1, e.end + 300)), _ => (left, right) };
+            // most rows of one strand lie one way round; a few the other way, or with nothing on one side
+            let (before, after) = match i % 10 { 8 => (right, left), 9 => ((start, start - 1), right), _ => (left, right) };
+            rows.push(AltRow { gene: "g", scaffold: "s", before, after });
+        }
+        let run = |al: &mut Aligner, rows: &[AltRow]| -> Vec<_> {
+            alternatives(al, 0, &hmm, g, &e, strand, rows, &sc, 0.5, 0.0, 0.3, 10.0).into_iter()
+                .map(|(v, log)| (v.into_iter().map(|e| (e.start, e.end, e.k1, e.k2)).collect::<Vec<_>>(), log)).collect()
+        };
+        let alone: Vec<_> = rows.iter().flat_map(|r| run(&mut Aligner::default(), std::slice::from_ref(r))).collect();
+        assert!(alone[0].0.len() >= 4 && alone[1].0.is_empty(), "alternatives found: {} and {}", alone[0].0.len(), alone[1].0.len());
+        assert_eq!(alone, run(&mut Aligner::default(), &rows));
+        for _ in 0..3 {
+            let crew = std::sync::Arc::new(Crew::new(4));
+            let shared = std::thread::scope(|sc| {
+                for _ in 0..3 { sc.spawn(|| crew.work(&mut Aligner::default(), |_| ())); }
+                let mut al = Aligner::default();
+                al.sw.crew = Some(crew.clone());
+                let mut got = Vec::new();
+                crew.work(&mut al, |al| got = run(al, &rows));
+                got
+            });
+            assert_eq!(alone, shared);
+        }
     }
 }

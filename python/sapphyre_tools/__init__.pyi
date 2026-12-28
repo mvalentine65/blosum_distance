@@ -200,3 +200,9 @@ def exonfill_run(
 def repeat_copy_matches(
     groups: List[Tuple[List[str], List[str]]], threads: int = ...
 ) -> List[List[Tuple[int, float, float, float]]]: ...
+
+def profile_exon_bits(window: str, acceptors: list[int], profile: bytes) -> float:
+    """Best profile score in bits of one exon, or of two colinear exons less 3, each starting at one of acceptors.
+
+    profile: float64 rows of 22 (ARNDCQEGHILKMFPSTWYV, stop, unknown), one per column.
+    """

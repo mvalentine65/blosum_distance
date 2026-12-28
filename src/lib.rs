@@ -6,6 +6,7 @@ mod genome_prep;
 mod genome_splice;
 mod flexcull;
 mod ntbatch;
+mod scaffold_bits;
 mod seedscan;
 mod shake;
 mod flankscan;
@@ -589,6 +590,7 @@ fn sapphyre_tools(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dedupe::dedupe_reads, m)?)?;
     m.add_class::<genome_prep::GenomeScanner>()?;
     m.add_function(wrap_pyfunction!(genome_prep::genome_windows, m)?)?;
+    m.add_function(wrap_pyfunction!(scaffold_bits::profile_exon_bits, m)?)?;
     m.add_function(wrap_pyfunction!(pseq::pack_pseq, m)?)?;
     m.add_function(wrap_pyfunction!(pseq::unpack_pseq, m)?)?;
     m.add_function(wrap_pyfunction!(pseq::unpack_pseq_many, m)?)?;

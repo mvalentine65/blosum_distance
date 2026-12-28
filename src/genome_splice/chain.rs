@@ -25,7 +25,8 @@ pub const SRC_TAIL: u8 = 4;
 pub const SRC_CUT: u8 = 5;
 pub const SRC_SIBFILL: u8 = 6;
 pub const SRC_LEAD: u8 = 7;
-pub const SRC_NAME: [&str; 8] = ["input", "orf", "splice", "alt", "tail", "cut", "sibfill", "lead"];
+pub const SRC_TRAIL: u8 = 8;
+pub const SRC_NAME: [&str; 9] = ["input", "orf", "splice", "alt", "tail", "cut", "sibfill", "lead", "trail"];
 
 #[derive(Clone, Copy, Debug)]
 pub struct ChainExon {
@@ -42,7 +43,8 @@ pub struct ChainExon {
     pub run: bool,
     /// an ORF piece that stays only if it pays for its intron (gate::owes_intron)
     pub owes: bool,
-    /// a lead exon: the 5' base of the next exon, where its references move it; 0: as the exon stands
+    /// a lead or trail exon: the 5' base of the next exon or the 3' base of the one before, where the references
+    /// move it; 0: as the exon stands
     pub five: i64,
 }
 

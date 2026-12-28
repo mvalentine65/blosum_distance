@@ -13,20 +13,20 @@ use std::collections::HashMap;
 /// nt upstream of the first exon searched for exon 1
 pub const REACH: i64 = 20_000;
 /// nt before and after the first exon's 5' end an acceptor may lie
-const EDGE_OUT: i64 = 60;
-const EDGE_IN: i64 = 90;
-const MIN_INTRON: i64 = 45;
+pub const EDGE_OUT: i64 = 60;
+pub const EDGE_IN: i64 = 90;
+pub const MIN_INTRON: i64 = 45;
 /// longest exon 1, codons
-const MAX_CODONS: i64 = 100;
+pub const MAX_CODONS: i64 = 100;
 /// residues of the first exon on the anchored alignment starts from
-const ANCHOR: usize = 45;
+pub const ANCHOR: usize = 45;
 /// references a start is read against (the nearest), and how many of them each start is judged on (its best)
 const NEAREST: usize = 5;
 const JUDGED: usize = 3;
 /// a reference counts a start at most this many bits under its own best one
 const FLOOR: f64 = 40.0;
 /// bits a start inside the first exon gets over one that needs an exon and an intron more
-const NO_EXON: f64 = 24.0;
+pub const NO_EXON: f64 = 24.0;
 /// bits the best start must lead the next by
 const MARGIN: f64 = 5.0;
 /// the same for an exon 1 more than FAR nt away
@@ -38,8 +38,8 @@ const BITS: f64 = 40.0;
 const IN_MARGIN: f64 = 15.0;
 const IN_BITS: f64 = 60.0;
 /// site scores (ln x 1.5) a donor and an acceptor must reach
-const DONOR: f64 = 0.0;
-const ACCEPTOR: f64 = 0.0;
+pub const DONOR: f64 = 0.0;
+pub const ACCEPTOR: f64 = 0.0;
 const GO: i32 = 11;
 const GE: i32 = 1;
 const NEG: i32 = -1_000_000;
@@ -50,7 +50,7 @@ fn sub(a: u8, b: u8) -> i32 {
 }
 
 /// Bits of a site score.
-fn bits(s: f64) -> f64 { s / 1.5 / std::f64::consts::LN_2 }
+pub fn bits(s: f64) -> f64 { s / 1.5 / std::f64::consts::LN_2 }
 
 /// References aligned side by side.
 const LANES: usize = 16;
@@ -209,9 +209,48 @@ pub struct Found {
 /// One start: exon 1 (none for an ATG inside the first exon), residue of the row it joins at, its sites' bits.
 struct Cand { atg: usize, w: Vec<u8>, x: usize, site: f64, ex: Option<(usize, usize, usize, f64, f64)> }
 
+/// One way a row may begin (or, all of it reversed, end): what it adds before the row's residue x, the bits of its
+/// splice sites, and where it begins.
+pub struct End { pub key: usize, pub w: Vec<u8>, pub x: usize, pub site: f64 }
+
+/// The best of the ends, judged by the nearest references: its place in cs, bits, margin over the next that begins
+/// elsewhere, and the references' identity. None when the row as it stands (from residue e of p) fits them as well.
+pub fn judge(p: &[u8], e: usize, anchor: usize, mut cs: Vec<End>, refs: &[&[u8]]) -> Option<(usize, f64, f64, f64)> {
+    // the nearest references, each anchored on the residue the row's anchor pairs with
+    let head = &p[..p.len().min(anchor + 80)];
+    let qs: Vec<&[u8]> = refs.iter().map(|r| &r[..r.len().min(400)]).collect();
+    let mut near: Vec<(f64, &[u8], usize, usize)> = locals(head, &qs).into_iter().zip(&qs).filter_map(|((map, id, n), &q)| {
+        if n < 25 { return None; }
+        (anchor..head.len().min(anchor + 40)).find_map(|i| map[i].map(|j| (id, q, i, j)))
+    }).collect();
+    near.sort_by(|a, b| b.0.total_cmp(&a.0));
+    near.truncate(NEAREST);
+    if near.is_empty() { return None; }
+    let id = near[near.len() / 2].0;
+    // the row as it stands, read against the same references: a new start must fit them better
+    let rivals = cs.len();
+    cs.push(End { key: usize::MAX, w: Vec::new(), x: e, site: 0.0 });
+    let mut by: Vec<Vec<f64>> = vec![Vec::new(); cs.len()];
+    for &(_, q, i, j) in &near {
+        let h = suffixes(&p[..i], &q[..j]);
+        let v: Vec<f64> = cs.iter().map(|c| score(&c.w, c.x, &q[..j], &h) as f64 / 2.0).collect();
+        let top = v.iter().copied().fold(f64::MIN, f64::max);
+        for (b, s) in by.iter_mut().zip(&v) { b.push(s.max(top - FLOOR)); }
+    }
+    let total: Vec<f64> = by.iter_mut().zip(&cs).map(|(v, c)| {
+        v.sort_by(|a, b| b.total_cmp(a));
+        let k = v.len().min(JUDGED);
+        v[..k].iter().sum::<f64>() / k as f64 + c.site
+    }).collect();
+    let b = (0..rivals).max_by(|&i, &j| total[i].total_cmp(&total[j]))?;
+    if total[b] - cs[b].site <= total[rivals] { return None; }
+    let next = (0..rivals).filter(|&i| cs[i].key != cs[b].key).map(|i| total[i]).fold(f64::MIN, f64::max);
+    Some((b, total[b], (total[b] - next).min(999.0), id))
+}
+
 /// win: the coding strand from up to REACH nt upstream of the row's first exon to that exon's end; cod: the first
 /// whole codon of the exon in it; first_nt: the exon's length from there; prot: the row's protein from that codon on.
-pub fn find(code: Code, win: &[u8], cod: usize, first_nt: usize, prot: &[u8], refs: &[Vec<u8>], acc: &AccTable) -> Option<Found> {
+pub fn find(code: Code, win: &[u8], cod: usize, first_nt: usize, prot: &[u8], refs: &[&[u8]], acc: &AccTable) -> Option<Found> {
     if prot.len() < 25 || refs.is_empty() || cod + 3 > win.len() || &win[cod..cod + 3] == b"ATG" { return None; }
     // the first exon read back to a stop
     let mut ext: Vec<u8> = Vec::new();
@@ -270,39 +309,12 @@ pub fn find(code: Code, win: &[u8], cod: usize, first_nt: usize, prot: &[u8], re
         }
     }
     if cs.is_empty() { return None; }
-    // the nearest references, each anchored on the residue the row's anchor pairs with
-    let head = &p[..p.len().min(anchor + 80)];
-    let qs: Vec<&[u8]> = refs.iter().map(|r| &r[..r.len().min(400)]).collect();
-    let mut near: Vec<(f64, &[u8], usize, usize)> = locals(head, &qs).into_iter().zip(&qs).filter_map(|((map, id, n), &q)| {
-        if n < 25 { return None; }
-        (anchor..head.len().min(anchor + 40)).find_map(|i| map[i].map(|j| (id, q, i, j)))
-    }).collect();
-    near.sort_by(|a, b| b.0.total_cmp(&a.0));
-    near.truncate(NEAREST);
-    if near.is_empty() { return None; }
-    let id = near[near.len() / 2].0;
-    // the row as it stands, read against the same references: a new start must fit them better
-    let rivals = cs.len();
-    cs.push(Cand { atg: cod, w: Vec::new(), x: e, site: 0.0, ex: None });
-    let mut by: Vec<Vec<f64>> = vec![Vec::new(); cs.len()];
-    for &(_, q, i, j) in &near {
-        let h = suffixes(&p[..i], &q[..j]);
-        let v: Vec<f64> = cs.iter().map(|c| score(&c.w, c.x, &q[..j], &h) as f64 / 2.0).collect();
-        let top = v.iter().copied().fold(f64::MIN, f64::max);
-        for (b, s) in by.iter_mut().zip(&v) { b.push(s.max(top - FLOOR)); }
-    }
-    let total: Vec<f64> = by.iter_mut().zip(&cs).map(|(v, c)| {
-        v.sort_by(|a, b| b.total_cmp(a));
-        let k = v.len().min(JUDGED);
-        v[..k].iter().sum::<f64>() / k as f64 + c.site
-    }).collect();
-    let b = (0..rivals).max_by(|&i, &j| total[i].total_cmp(&total[j]))?;
-    if total[b] - cs[b].site <= total[rivals] { return None; }
-    let next = (0..rivals).filter(|&i| cs[i].atg != cs[b].atg).map(|i| total[i]).fold(f64::MIN, f64::max);
+    let ends = cs.iter().map(|c| End { key: c.atg, w: c.w.clone(), x: c.x, site: c.site }).collect();
+    let (b, bits, margin, id) = judge(&p, e, anchor, ends, refs)?;
     let (donor_end, five, split, donor, acceptor) = cs[b].ex.unwrap_or((0, cs[b].atg, 0, 0.0, 0.0));
-    let (margin, least) = if donor_end == 0 { (IN_MARGIN, IN_BITS) } else { (if five - donor_end > FAR { FAR_MARGIN } else { MARGIN }, BITS) };
-    if total[b] - next < margin || total[b] < least { return None; }
-    Some(Found { atg: cs[b].atg, donor_end, five, split, donor, acceptor, bits: total[b], margin: (total[b] - next).min(999.0), id })
+    let (lead, least) = if donor_end == 0 { (IN_MARGIN, IN_BITS) } else { (if five - donor_end > FAR { FAR_MARGIN } else { MARGIN }, BITS) };
+    if margin < lead || bits < least { return None; }
+    Some(Found { atg: cs[b].atg, donor_end, five, split, donor, acceptor, bits, margin, id })
 }
 
 /// Each gene's reference proteins (gene, tab, protein), gaps and stops out; empty when there is no such file.

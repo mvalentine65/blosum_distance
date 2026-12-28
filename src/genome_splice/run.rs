@@ -3,7 +3,7 @@
 //! .exons.tsv, .chains.tsv, .junctions.tsv, .refined.tsv, .disablements.tsv,
 //! .pseudo.tsv, .gff3) plus .acceptor.tsv, .cut.tsv and .rebase.tsv, genomic 1-based coordinates.
 
-use super::chain::{add_exon, module_block, Window, sibling_mask, sort_exons, SRC_ALT, SRC_CUT, SRC_INPUT, SRC_LEAD, SRC_ORF, SRC_SIBFILL, SRC_TAIL, chain_junctions, chain_windows, load_genome, read_chains, write_chains, Chain, ChainExon, ChainOpts, GAP, KIND_NAME, SRC_NAME, SRC_SPLICE};
+use super::chain::{add_exon, module_block, Window, sibling_mask, sort_exons, SRC_ALT, SRC_CUT, SRC_INPUT, SRC_LEAD, SRC_ORF, SRC_SIBFILL, SRC_TAIL, SRC_TRAIL, chain_junctions, chain_windows, load_genome, read_chains, write_chains, Chain, ChainExon, ChainOpts, GAP, KIND_NAME, SRC_NAME, SRC_SPLICE};
 use super::crew::Crew;
 use super::hmm::{read_hmms, Hmm};
 use super::junction::{junction, junction_multi, Junction, JxStatus};
@@ -1092,18 +1092,21 @@ struct JxOut {
     stopfree: f64,
 }
 
-/// A lead exon's junction: its sites as the search found them, with no model nodes to align.
+/// A lead or trail exon's junction: its sites as the search found them, with no model nodes to align.
 fn lead_junction(c: &Chain, a: &ChainExon, b: &ChainExon, sc: &[u8]) -> JxOut {
     let plus = c.strand == b'+';
     let (don_g, acc_g) = if plus { (a.end, b.start) } else { (a.start, b.end) };
     let acc_g = if a.five != 0 { a.five } else { acc_g };
+    let don_g = if b.src == SRC_TRAIL && b.five != 0 { b.five } else { don_g };
+    // bases of the split codon before the intron
+    let phase = if b.src == SRC_TRAIL { (if plus { acc_g - b.codon } else { b.codon - acc_g }).rem_euclid(3) as i32 } else { ((a.end - a.start + 1) % 3) as i32 };
     let on = |p: i64| -> u8 {
         let x = sc[(p - 1) as usize].to_ascii_uppercase();
         if plus { x } else { match x { b'A' => b'T', b'T' => b'A', b'C' => b'G', b'G' => b'C', _ => b'N' } }
     };
     let d = if plus { 1 } else { -1 };
     let sites = JxSites { ok: true, don_g, acc_g, don_site: [on(don_g + d), on(don_g + 2 * d)], acc_site: [on(acc_g - 2 * d), on(acc_g - d)],
-                          phase: ((a.end - a.start + 1) % 3) as i32, n_inner: 0, inner: Vec::new(), joined: false };
+                          phase, n_inner: 0, inner: Vec::new(), joined: false };
     JxOut { sites, pseudo: Pseudo::default(), status: "lead", gap: (acc_g - don_g).abs() - 1, dis: Vec::new(), stopfree: f64::NAN }
 }
 
@@ -1192,7 +1195,7 @@ fn refine_all(models: &[Hmm], mid: &HashMap<String, usize>, o: &Opts, cs: &[Chai
         let c = &cs[*ci];
         let (a, b) = (&c.ex[*ia], &c.ex[*ib]);
         let sc = &genome[&c.scaffold];
-        if a.src == SRC_LEAD { return lead_junction(c, a, b, sc); }
+        if a.src == SRC_LEAD || b.src == SRC_TRAIL { return lead_junction(c, a, b, sc); }
         let hid = mid[&c.model];
         let lo = a.start.min(b.start);
         let hi = a.end.max(b.end);
@@ -1800,14 +1803,14 @@ pub fn run(models_path: &str, chains_path: &str, genome_src: GenomeSrc, prefix: 
         }
     }
     lap("add_alternatives");
-    let mut starts: HashMap<String, i64> = HashMap::new();
+    let (mut starts, mut stops): (HashMap<String, i64>, HashMap<String, i64>) = (HashMap::new(), HashMap::new());
     if do_refine && o.lead {
         // the refined first exons say which rows open on an acceptor; their junctions stay cached
         let (r, _) = refine_all(&models, &mid, o, &cs, &genome, true, false, &mut cache, None, None);
         let refs = super::ref_lead::read_refs(&format!("{chains_path}.refs"));
-        let (s, at) = add_lead_exons(&mut cs, &r, &genome, o.prm.code, &o.prm.acc, &refs, o.threads);
+        let (s, at, to) = add_lead_exons(&mut cs, &r, &genome, o.prm.code, &o.prm.acc, &refs, &mid.iter().map(|(k, &h)| (k.clone(), models[h].m)).collect(), o.threads);
         out.buf("lead").push_str("# gene scaffold strand start end donor acceptor intron margin(references) bits identity\n");
-        starts = at;
+        (starts, stops) = (at, to);
         out.buf("lead").push_str(&s);
     }
     lap("lead exons");
@@ -1815,6 +1818,7 @@ pub fn run(models_path: &str, chains_path: &str, genome_src: GenomeSrc, prefix: 
         let (mut r, p) = refine_all(&models, &mid, o, &cs, &genome, do_refine, do_pseudo, &mut cache, Some(&mut out), None);
         // starts the references chose inside a first exon
         for (i, c) in cs.iter().enumerate() { if let Some(&g) = starts.get(&c.gene) { r.ex[i][0].start_g = g; } }
+        for (i, c) in cs.iter().enumerate() { if let (Some(&g), Some(e)) = (stops.get(&c.gene), r.ex[i].last_mut()) { e.stop_g = g; } }
         (Some(r), Some(p))
     } else { (None, None) };
     lap("final refine + pseudo");

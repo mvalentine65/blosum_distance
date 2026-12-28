@@ -3,7 +3,7 @@
 //! acceptor from the junction before it and its donor from the junction after
 //! it; gene ends keep their input coordinates.
 
-use super::chain::{covered_nodes, Chain, ChainExon, SRC_CUT, SRC_INPUT, SRC_LEAD, SRC_NAME};
+use super::chain::{covered_nodes, Chain, ChainExon, SRC_CUT, SRC_INPUT, SRC_LEAD, SRC_NAME, SRC_TRAIL};
 use super::gate::{start_reach, take_stop, End, STOP_SCAN_NT};
 use super::junction::{JxStatus, Junction};
 use super::sites::{acceptor_default, base, revcomp, splice_scores, translate, Code};
@@ -190,6 +190,8 @@ impl Refine {
                 let cs0 = if plus { a } else { b };
                 if let Some(p) = start_upstream(code, sq, plus, cs0, reach) { if p != cs0 { self.ex[i][0].start_g = p; } }
             }
+            // a trail exon already ends on its own stop
+            if c.ex[n - 1].src == SRC_TRAIL { continue; }
             let last = end(m as i64 - c.ex[n - 1].k2);
             let (a, b) = self.span(c, i, n - 1);
             let ce = if plus { b } else { a };

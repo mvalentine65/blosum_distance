@@ -18,6 +18,7 @@ pub mod orf;
 mod pages;
 pub mod pseudo;
 pub mod ref_lead;
+pub mod ref_trail;
 pub mod refine;
 pub mod run;
 pub mod score;

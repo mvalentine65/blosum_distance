@@ -23,6 +23,11 @@ fn locus(lead: &str, far: usize, inside: &str) -> (Vec<u8>, usize, usize) {
     (format!("{s}{ex}").into_bytes(), s.len(), ex.len())
 }
 
+/// `find` on owned references
+fn find(code: Code, win: &[u8], cod: usize, n: usize, prot: &[u8], refs: &[Vec<u8>], acc: &AccTable) -> Option<Found> {
+    super::find(code, win, cod, n, prot, &refs.iter().map(|r| r.as_slice()).collect::<Vec<_>>(), acc)
+}
+
 fn refs(start: &str) -> Vec<Vec<u8>> { vec![format!("{start}{REST}").into_bytes(); 3] }
 
 #[test]

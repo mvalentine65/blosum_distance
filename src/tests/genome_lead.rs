@@ -104,3 +104,37 @@ fn test_a_lead_exon_fits_the_nodes_the_row_lacks() {
     // a fragment short of a long exon 1 takes no few-codon lead exon
     assert!(!crate::genome_splice::gate::lead_fits(4, 210));
 }
+
+
+fn row(gene: &str, kind: &str, ex: &[(i64, i64, i64, i64)]) -> super::super::chain::Chain {
+    use super::super::chain::{Chain, ChainExon, SRC_INPUT};
+    Chain { gene: gene.into(), model: "m".into(), scaffold: "s".into(), strand: b'+', klo: 1, khi: 400,
+        flank_only: kind == "n", passive: kind == "p", imx: kind == "imx", learn: false, alt_of: None, rebased: None,
+        ex: ex.iter().map(|&(start, end, k1, k2)| ChainExon { start, end, k1, k2, src: SRC_INPUT, codon: 0, bits: 0.0, run: false, owes: false, five: 0 }).collect() }
+}
+
+/// rows on the same first or last exon are searched once, on the base row; an alternative first or last exon of its own
+/// is searched on its row; a row that begins inside the gene, or a passive row, is not searched
+#[test]
+fn test_each_end_exon_is_searched_once() {
+    let (a, m, m2, z, y, n) = ((1000, 1100, 1, 30), (2000, 2100, 31, 60), (2500, 2600, 31, 60), (3000, 3100, 61, 90), (4000, 4100, 61, 90), (500, 600, 1, 30));
+    let cs = vec![row("g#3", "", &[a, m, z]),          // base
+                  row("g#3_1", "imx", &[a, m2, z]),    // shares both ends
+                  row("g#3_2", "n", &[n, m, z]),       // its own first exon, upstream
+                  row("g#3_3", "imx", &[m2, z]),       // begins on its module, inside the gene
+                  row("g#3_4", "", &[a, m, y]),        // its own last exon
+                  row("g#4", "", &[(100, 200, 1, 30), (300, 400, 31, 60)]),
+                  row("g#r9", "p", &[(150, 160, 5, 8)])];
+    let (rs, re) = end_reps(&cs);
+    assert_eq!(rs, vec![0, 0, 2, usize::MAX, 0, 5, usize::MAX]);
+    assert_eq!(re, vec![0, 0, 0, 0, 4, 5, usize::MAX]);
+}
+
+/// a base row that lacks the start an alternative row holds further out is no end of the gene
+#[test]
+fn test_a_row_short_at_its_start_is_not_searched() {
+    let cs = vec![row("g#1", "", &[(2000, 2100, 31, 60), (3000, 3100, 61, 90)]), row("g#1_1", "n", &[(1000, 1100, 1, 30), (2000, 2100, 31, 60), (3000, 3100, 61, 90)])];
+    let (rs, re) = end_reps(&cs);
+    assert_eq!(rs, vec![usize::MAX, 1]);
+    assert_eq!(re, vec![0, 0]);
+}

@@ -178,7 +178,7 @@ pub fn add_lead_exons(cs: &mut [Chain], rf: &Refine, genome: &HashMap<String, Ve
     for v in iv.values_mut() { v.sort_by_key(|x| x.0); }
     // the first exon's 5' base, the frame it holds and the nearest exon of any row upstream, for a row that may gain an exon 1
     let open = |i: usize, c: &Chain| -> Option<(i64, i64, i64)> {
-        if c.passive || c.flank_only || c.imx || c.ex.is_empty() || c.ex[0].src == SRC_LEAD || c.ex[0].codon == 0 { return None; }
+        if c.passive || c.ex.is_empty() || c.ex[0].src == SRC_LEAD || c.ex[0].codon == 0 { return None; }
         if rf.ex[i][0].start_g != 0 { return None; }
         let sq = genome.get(&c.scaffold)?;
         let plus = c.strand == b'+';
@@ -191,7 +191,7 @@ pub fn add_lead_exons(cs: &mut [Chain], rf: &Refine, genome: &HashMap<String, Ve
     // a row whose last exon has no stop: the nearest exon of any row downstream
     let open_end = |i: usize, c: &Chain| -> Option<i64> {
         let n = c.ex.len();
-        if c.passive || c.flank_only || c.imx || n == 0 || c.ex[n - 1].src == SRC_TRAIL || rf.ex[i][n - 1].stop_g != 0 { return None; }
+        if c.passive || n == 0 || c.ex[n - 1].src == SRC_TRAIL || rf.ex[i][n - 1].stop_g != 0 { return None; }
         let sq = genome.get(&c.scaffold)?;
         let plus = c.strand == b'+';
         let (a, b) = rf.span(c, i, n - 1);
@@ -226,22 +226,36 @@ pub fn add_lead_exons(cs: &mut [Chain], rf: &Refine, genome: &HashMap<String, Ve
     for (c, p) in cs.iter().zip(&own) {
         if let (Some(p), Some(v)) = (p, heads.get_mut(c.model.as_str())) { v.push(p); }
     }
+    // each first and last exon is searched once, on the row end_reps picks for it, and what is found goes to every row
+    // that opens or ends on it
+    let (rs, re) = end_reps(cs);
     let found: Vec<Option<(Option<Lead>, i64, f64, f64, f64)>> = {
         let cs = &*cs;
         par_map(cs.len(), threads, |_| 1, |i, _| {
+            if rs[i] != i { return None; }
             let (five, _, bound) = open(i, &cs[i])?;
             ref_lead_of(code, &cs[i], rf, i, &genome[&cs[i].scaffold], five, bound, heads.get(cs[i].model.as_str())?, acc)
         })
     };
     let ends: Vec<Option<(Option<(Lead, i64)>, i64, f64, f64, f64)>> = {
         let cs = &*cs;
-        par_map(cs.len(), threads, |_| 1, |i, _| ref_trail_of(code, &cs[i], rf, i, genome.get(&cs[i].scaffold)?, open_end(i, &cs[i])?, tails.get(cs[i].model.as_str())?, acc))
+        par_map(cs.len(), threads, |_| 1, |i, _| {
+            if re[i] != i { return None; }
+            ref_trail_of(code, &cs[i], rf, i, genome.get(&cs[i].scaffold)?, open_end(i, &cs[i])?, tails.get(cs[i].model.as_str())?, acc)
+        })
     };
+    // the splice-signal search, where the references chose nothing
+    let old: Vec<Option<Lead>> = (0..cs.len()).map(|i| {
+        let c = &cs[i];
+        if rs[i] != i || found[i].is_some() || c.ex.len() < 2 { return None; }
+        let (five, f, bound) = open(i, c)?;
+        let ld = find_lead(code, &genome[&c.scaffold], c.strand == b'+', five, f, bound, acc)?;
+        lead_fits((ld.end - ld.start + 1) / 3, c.ex[0].k1 - c.klo).then_some(ld)
+    }).collect();
     let ms: Vec<i64> = cs.iter().map(|c| nodes.get(&c.model).copied().unwrap_or(0) as i64).collect();
     let (mut log, mut starts, mut stops) = (String::new(), HashMap::new(), HashMap::new());
     for (i, c) in cs.iter_mut().enumerate() {
-        let start = open(i, c);
-        match ends[i] {
+        match if re[i] == usize::MAX { None } else { ends[re[i]] } {
             Some((None, stop, margin, bits, id)) => {
                 stops.insert(c.gene.clone(), stop);
                 let _ = writeln!(log, "{}\t{}\t{}\t{}\t{}\ton\t-\t0\t{:.1}\t{:.1}\t{:.2}", c.gene, c.scaffold, c.strand as char, stop, stop, margin, bits, id);
@@ -253,25 +267,69 @@ pub fn add_lead_exons(cs: &mut [Chain], rf: &Refine, genome: &HashMap<String, Ve
             }
             None => {}
         }
-        let Some((five, f, bound)) = start else { continue };
-        let (sq, plus) = (&genome[&c.scaffold], c.strand == b'+');
-        if let Some((None, atg, margin, bits, id)) = found[i] {
+        let r = rs[i];
+        if r == usize::MAX { continue; }
+        if let Some((None, atg, margin, bits, id)) = found[r] {
             starts.insert(c.gene.clone(), atg);
             let _ = writeln!(log, "{}\t{}\t{}\t{}\t{}\tinside\t-\t0\t{:.1}\t{:.1}\t{:.2}", c.gene, c.scaffold, c.strand as char, atg, atg, margin, bits, id);
             continue;
         }
-        if let Some((Some(ld), five2, margin, bits, id)) = found[i] {
+        if let Some((Some(ld), five2, margin, bits, id)) = found[r] {
             c.ex.insert(0, ChainExon { start: ld.start, end: ld.end, k1: 0, k2: 0, src: SRC_LEAD, codon: ld.atg, bits: 0.0, run: false, owes: false, five: five2 });
             let _ = writeln!(log, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{:.1}\t{:.2}", c.gene, c.scaffold, c.strand as char, ld.start, ld.end, ld.donor, ld.acceptor, ld.intron, margin, bits, id);
             continue;
         }
-        if c.ex.len() < 2 { continue; }
-        let Some(ld) = find_lead(code, sq, plus, five, f, bound, acc) else { continue };
-        if !lead_fits((ld.end - ld.start + 1) / 3, c.ex[0].k1 - c.klo) { continue; }
+        let Some(ld) = old[r] else { continue };
         c.ex.insert(0, ChainExon { start: ld.start, end: ld.end, k1: 0, k2: 0, src: SRC_LEAD, codon: ld.atg, bits: 0.0, run: false, owes: false, five: 0 });
         let _ = writeln!(log, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", c.gene, c.scaffold, c.strand as char, ld.start, ld.end, ld.donor, ld.acceptor, ld.intron);
     }
     (log, starts, stops)
+}
+
+/// The gene a row is of: its name up to the row's own suffix (_n, @n, ~mn).
+fn cluster_of(gene: &str) -> &str {
+    match gene.find('#') {
+        Some(h) => gene[h + 1..].find(|ch: char| matches!(ch, '_' | '@' | '~')).map_or(gene, |k| &gene[..h + 1 + k]),
+        None => gene,
+    }
+}
+
+/// The row each row's start and end are searched on: rows of a gene that open on the same exon share what is found
+/// before it, and rows that end on the same exon what is found after it, so each such exon is searched once, on the row
+/// that stands best for the rest (a base row, then the one with the most exons). usize::MAX where none is: a passive
+/// row, or an exon that is no end of the gene, because another of its rows has an exon further out with nodes of the
+/// model before it (after it, at the end): the row begins or ends inside the gene.
+pub fn end_reps(cs: &[Chain]) -> (Vec<usize>, Vec<usize>) {
+    let clu: Vec<&str> = cs.iter().map(|c| cluster_of(&c.gene)).collect();
+    let mut held: HashMap<(&str, &str, u8), Vec<&ChainExon>> = HashMap::new();
+    for (c, &g) in cs.iter().zip(&clu) {
+        if c.passive { continue; }
+        held.entry((g, c.scaffold.as_str(), c.strand)).or_default().extend(c.ex.iter().filter(|e| e.src != SRC_LEAD && e.src != SRC_TRAIL));
+    }
+    let rank = |i: usize| { let c = &cs[i]; ((c.imx || c.flank_only || c.alt_of.is_some()) as u8, usize::MAX - c.ex.len(), i) };
+    let side = |last: bool| -> Vec<usize> {
+        let at = |i: usize| -> Option<&ChainExon> { let c = &cs[i]; if c.passive { None } else if last { c.ex.last() } else { c.ex.first() } };
+        let key = |i: usize, e: &ChainExon| (clu[i], cs[i].scaffold.as_str(), cs[i].strand, e.start, e.end);
+        let inside = |i: usize, e: &ChainExon| {
+            let plus = cs[i].strand == b'+';
+            held[&(clu[i], cs[i].scaffold.as_str(), cs[i].strand)].iter().any(|x| if last {
+                x.k1 > e.k2 && if plus { x.start > e.end } else { x.end < e.start }
+            } else {
+                x.k2 < e.k1 && if plus { x.end < e.start } else { x.start > e.end }
+            })
+        };
+        let mut best: HashMap<(&str, &str, u8, i64, i64), usize> = HashMap::new();
+        for i in 0..cs.len() {
+            let Some(e) = at(i) else { continue };
+            let b = best.entry(key(i, e)).or_insert(i);
+            if rank(i) < rank(*b) { *b = i; }
+        }
+        (0..cs.len()).map(|i| match at(i) {
+            Some(e) if !inside(i, e) => best[&key(i, e)],
+            _ => usize::MAX,
+        }).collect()
+    };
+    (side(false), side(true))
 }
 
 #[cfg(test)]

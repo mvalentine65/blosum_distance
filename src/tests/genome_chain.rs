@@ -9,7 +9,7 @@ fn ex(start: i64, end: i64, k1: i64, k2: i64) -> ChainExon {
 
 fn row(gene: &str, ex: Vec<ChainExon>) -> Chain {
     Chain { gene: gene.into(), model: "m".into(), scaffold: "s".into(), strand: b'+', klo: 1, khi: 800, flank_only: false,
-            passive: false, imx: false, learn: false, alt_of: None, rebased: None, ex }
+            passive: false, imx: false, nested: false, learn: false, alt_of: None, rebased: None, ex }
 }
 
 // a slot (nodes 613-708) whose sibling variant lies in the gap before row 0's variant
@@ -76,6 +76,17 @@ fn test_a_chain_read_for_its_sites_only_keeps_its_other_flag() {
     let cs = read_chains(p.to_str().unwrap()).unwrap();
     std::fs::remove_file(&p).unwrap();
     assert_eq!(cs.iter().map(|c| (c.learn, c.flank_only)).collect::<Vec<_>>(), [(false, false), (true, false), (true, true)]);
+}
+
+#[test]
+fn test_a_nested_row_is_read_as_an_alternative_and_written_back_nested() {
+    let p = std::env::temp_dir().join(format!("nested_chains_{}.tsv", std::process::id()));
+    std::fs::write(&p, "G\ta\tm\ts\t+\t1\t9\tnested\nG\tb\tm\ts\t+\t1\t9\tflank_only\n").unwrap();
+    let cs = read_chains(p.to_str().unwrap()).unwrap();
+    std::fs::remove_file(&p).unwrap();
+    assert_eq!(cs.iter().map(|c| (c.flank_only, c.nested)).collect::<Vec<_>>(), [(true, true), (true, false)]);
+    let w = write_chains(&cs);
+    assert!(w.contains("G\ta\tm\ts\t+\t1\t9\tnested\n") && w.contains("G\tb\tm\ts\t+\t1\t9\tflank_only\n"));
 }
 
 // has_alternative: the slot's variant in another row with the same neighbours, a split one, first exons, a paralog

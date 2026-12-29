@@ -7,9 +7,27 @@ fn ex(start: i64, end: i64, k1: i64, k2: i64, src: u8) -> ChainExon {
     ChainExon { start, end, k1, k2, src, codon: 0, bits: 0.0, run: false, owes: false, five: 0 }
 }
 
+#[test]
+fn test_an_n_terminal_row_takes_a_gap_exon_from_a_nested_sibling() {
+    // one start block: the nested row found an exon in the gap both rows share; the other row searched no gaps
+    let shared = |s| vec![ex(100, 200, 1, 30, SRC_INPUT), ex(5000, 5100, 81, 110, SRC_INPUT), s];
+    let mut nested = row("r#1_1", shared(ex(9000, 9100, 120, 150, SRC_INPUT)));
+    nested.flank_only = true; nested.nested = true;
+    nested.ex.insert(1, ex(2000, 2150, 31, 80, SRC_SPLICE));
+    let mut plain = row("r#1_2", shared(ex(9500, 9600, 120, 150, SRC_INPUT)));
+    plain.flank_only = true;
+    let mut cs = vec![nested, plain.clone()];
+    copy_to_flank_rows(&mut cs);
+    assert!(cs[1].ex.iter().any(|e| e.start == 2000 && e.end == 2150));
+    // a plain N-terminal sibling lends nothing
+    let mut cs = vec![{ let mut n = cs[0].clone(); n.nested = false; n }, plain];
+    copy_to_flank_rows(&mut cs);
+    assert!(!cs[1].ex.iter().any(|e| e.start == 2000));
+}
+
 fn row(gene: &str, ex: Vec<ChainExon>) -> Chain {
     Chain { gene: gene.into(), model: "AA1".into(), scaffold: "NT_033778.4".into(), strand: b'+', klo: 1, khi: 525,
-            flank_only: false, passive: false, imx: false, learn: false, alt_of: None, rebased: None, ex }
+            flank_only: false, passive: false, imx: false, nested: false, learn: false, alt_of: None, rebased: None, ex }
 }
 
 // Drosophila straw: exon 43037, then X1 (A/F's block) or X2 (D's and G's), then the ends
@@ -161,7 +179,7 @@ fn test_a_stop_inside_a_hit_is_kept_only_with_model_residues_past_it() {
     let a = ex(1, 150, 1, 50, SRC_INPUT);
     let b = ex(451, 495, 51, 65, SRC_ORF);
     let c = Chain { gene: "straw#0".into(), model: "straw".into(), scaffold: "s".into(), strand: b'+', klo: 1, khi: 65,
-                    flank_only: false, passive: false, imx: false, learn: false, alt_of: None, rebased: None, ex: vec![a, b] };
+                    flank_only: false, passive: false, imx: false, nested: false, learn: false, alt_of: None, rebased: None, ex: vec![a, b] };
     let jx_at = |g: i64| Junction { status: JxStatus::Ok, s: Vec::new(), w: sc.len() as i64, lo: 0, strand: b'+', gap: 0, d: 0, axe: 0, bxs: 0,
         res: super::super::splice::SpliceResult { dis: vec![super::super::splice::Disable { kind: DIS_STOP, pos: g - 1, n: 0, tight: true }],
                                                  ..Default::default() } };

@@ -109,7 +109,7 @@ fn test_a_lead_exon_fits_the_nodes_the_row_lacks() {
 fn row(gene: &str, kind: &str, ex: &[(i64, i64, i64, i64)]) -> super::super::chain::Chain {
     use super::super::chain::{Chain, ChainExon, SRC_INPUT};
     Chain { gene: gene.into(), model: "m".into(), scaffold: "s".into(), strand: b'+', klo: 1, khi: 400,
-        flank_only: kind == "n", passive: kind == "p", imx: kind == "imx", learn: false, alt_of: None, rebased: None,
+        flank_only: kind == "n", passive: kind == "p", imx: kind == "imx", nested: false, learn: false, alt_of: None, rebased: None,
         ex: ex.iter().map(|&(start, end, k1, k2)| ChainExon { start, end, k1, k2, src: SRC_INPUT, codon: 0, bits: 0.0, run: false, owes: false, five: 0 }).collect() }
 }
 

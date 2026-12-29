@@ -46,7 +46,7 @@ fn gene(sc: &mut [u8], at: usize, pep: &[u8], strand: u8) -> Chain {
     let place = |a: i64, b: i64| if strand == b'-' { (at as i64 + n - b + 1, at as i64 + n - a + 1) } else { (at as i64 + a, at as i64 + b) };
     let ex = |(start, end): (i64, i64), k1, k2| ChainExon { start, end, k1, k2, src: SRC_INPUT, codon: 0, bits: 0.0, run: false, owes: false, five: 0 };
     Chain { gene: format!("g#{at}"), model: "t".into(), scaffold: "s".into(), strand, klo: 1, khi: pep.len() as i64, flank_only: false,
-            passive: false, imx: false, learn: false, alt_of: None, rebased: None,
+            passive: false, imx: false, nested: false, learn: false, alt_of: None, rebased: None,
             ex: vec![ex(place(1, 60), 1, 20), ex(place(261, n), 21, pep.len() as i64)] }
 }
 

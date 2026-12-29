@@ -60,6 +60,9 @@ pub struct Chain {
     pub passive: bool,
     /// an IMX isoform row: gets no alternatives of its own (its base row does)
     pub imx: bool,
+    /// an N-terminal row with exons of its own inside its start block (nested mutually exclusive exons): flank_only
+    /// like any N-terminal row, but it gets its own gap windows and lends its recovered exons to its siblings
+    pub nested: bool,
     /// only read for the genome's splice sites (learn_sites), then left out of the run
     pub learn: bool,
     /// an alternative isoform: parent chain and the start-end of the exon it replaces
@@ -94,8 +97,8 @@ pub fn read_chains(path: &str) -> Result<Vec<Chain>, String> {
             chains.push(Chain {
                 gene: f[1].into(), model: f[2].into(), scaffold: f[3].into(), strand: f[4].as_bytes()[0],
                 klo: f[5].parse().unwrap_or(0), khi: f[6].parse().unwrap_or(0),
-                flank_only: f.len() >= 8 && f[7] == "flank_only", passive: f.len() >= 8 && f[7] == "passive",
-                imx: f.len() >= 8 && f[7] == "imx", learn: f[7..].contains(&"learn"), alt_of: None, rebased: None, ex: Vec::new(),
+                flank_only: f.len() >= 8 && (f[7] == "flank_only" || f[7] == "nested"), passive: f.len() >= 8 && f[7] == "passive",
+                imx: f.len() >= 8 && f[7] == "imx", nested: f.len() >= 8 && f[7] == "nested", learn: f[7..].contains(&"learn"), alt_of: None, rebased: None, ex: Vec::new(),
             });
         } else if f[0].starts_with('E') && f.len() >= 6 {
             if let Some(&i) = idx.get(f[1]) {
@@ -204,7 +207,7 @@ pub fn chain_windows(cs: &[Chain], genome: &HashMap<String, Vec<u8>>, o: &ChainO
         let ivs = &iv[c.scaffold.as_str()];
         let all_gaps = only.is_none_or(|s| s.contains(&(i, GAP)));
         let is_new = |e: &ChainExon| new_gaps.is_some_and(|s| s.contains(&(i, e.start, e.end)));
-        if !c.flank_only && (all_gaps || c.ex.iter().any(|e| is_new(e))) {
+        if (!c.flank_only || c.nested) && (all_gaps || c.ex.iter().any(|e| is_new(e))) {
             for j in 1..c.ex.len() {
                 let (a, b) = (&c.ex[j - 1], &c.ex[j]);
                 if !all_gaps && !is_new(a) && !is_new(b) { continue; }
@@ -379,7 +382,7 @@ pub fn add_exon(c: &mut Chain, e: &ChainExon) -> bool {
 pub fn write_chains(cs: &[Chain]) -> String {
     let mut s = String::from("# G gene model scaffold strand k_lo k_hi [flag] [alt_of=parent:start-end] [rebased=owner]\n# E gene start end k1 k2 source\n");
     for c in cs {
-        let flag = if c.flank_only { "\tflank_only" } else if c.passive { "\tpassive" } else if c.imx { "\timx" } else { "" };
+        let flag = if c.nested { "\tnested" } else if c.flank_only { "\tflank_only" } else if c.passive { "\tpassive" } else if c.imx { "\timx" } else { "" };
         let mut tags = String::new();
         if let Some(a) = &c.alt_of { let _ = write!(tags, "\talt_of={a}"); }
         if let Some(r) = &c.rebased { let _ = write!(tags, "\trebased={r}"); }

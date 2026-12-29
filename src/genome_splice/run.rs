@@ -313,14 +313,15 @@ fn masked(seq: &[u8], start: i64, mask: Option<(i64, i64)>) -> Vec<u8> {
     s
 }
 
-/// N-terminal (flank_only) rows get no gap windows: copy in a sibling's recovered exons from gaps sharing a flank.
+/// N-terminal (flank_only) rows get no gap windows: copy in a sibling's recovered exons from gaps sharing a flank. A
+/// nested row searched its own gaps, so it lends its exons as a base row does.
 fn copy_to_flank_rows(cs: &mut [Chain]) {
     let same = |x: &ChainExon, y: &ChainExon| x.start == y.start && x.end == y.end;
     let mut add: Vec<(usize, ChainExon)> = Vec::new();
     for (i, c) in cs.iter().enumerate() {
         if !c.flank_only { continue; }
         for s in cs.iter() {
-            if s.flank_only || s.passive || s.model != c.model || s.scaffold != c.scaffold || s.strand != c.strand { continue; }
+            if (s.flank_only && !s.nested) || s.passive || s.model != c.model || s.scaffold != c.scaffold || s.strand != c.strand { continue; }
             for w in 1..c.ex.len() {
                 let (a, b) = (&c.ex[w - 1], &c.ex[w]);
                 if !s.ex.iter().any(|x| same(x, a) || same(x, b)) { continue; }
@@ -666,7 +667,7 @@ fn tail_probes(rows: &[TailRow], cs: &[Chain], models: &[Hmm], mid: &HashMap<Str
     let mut probes: Vec<Chain> = rows.iter().enumerate().map(|(i, r)| {
         let c = &cs[r.ci];
         Chain { gene: format!("{}~tp{}", c.gene, i), model: c.model.clone(), scaffold: c.scaffold.clone(), strand: c.strand, klo: c.klo, khi: c.khi,
-                flank_only: false, passive: false, imx: false, learn: false, alt_of: None, rebased: None, ex: c.ex[..r.own].to_vec() }
+                flank_only: false, passive: false, imx: false, nested: false, learn: false, alt_of: None, rebased: None, ex: c.ex[..r.own].to_vec() }
     }).collect();
     let bounds: Vec<(i64, i64)> = rows.iter().map(|r| (r.lo, r.hi)).collect();
     probe_rounds(&mut probes, &bounds, models, mid, genome, o);

@@ -10,7 +10,7 @@ fn ex(start: i64, end: i64, k1: i64, k2: i64) -> ChainExon {
 
 fn row(gene: &str, strand: u8, ex: Vec<ChainExon>) -> Chain {
     Chain { gene: gene.into(), model: "m".into(), scaffold: "s".into(), strand, klo: 1, khi: 1977, flank_only: false,
-            passive: false, imx: false, learn: false, alt_of: None, rebased: None, ex }
+            passive: false, imx: false, nested: false, learn: false, alt_of: None, rebased: None, ex }
 }
 
 // Arrhopalites exon 9: module 1 is split over rows #0_1 (first part) and #0_2 (last part); #0_4 has both its parts

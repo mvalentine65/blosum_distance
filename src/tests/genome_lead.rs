@@ -130,6 +130,41 @@ fn test_each_end_exon_is_searched_once() {
     assert_eq!(re, vec![0, 0, 0, 0, 4, 5, usize::MAX]);
 }
 
+/// the search passes over the one exon it is told to, and no other
+#[test]
+fn test_the_search_passes_over_one_alternative_only() {
+    let iv = vec![(100, 200), (300, 350), (500, 600), (900, 1000), (1200, 1300)];
+    assert_eq!(left_past(&iv, 900, None), 600);
+    assert_eq!(left_past(&iv, 900, Some((500, 600))), 350);
+    assert_eq!(left_past(&iv, 250, Some((100, 200))), 0);
+    assert_eq!(right_past(&iv, 400, 5000, None), 500);
+    assert_eq!(right_past(&iv, 400, 5000, Some((500, 600))), 900);
+    assert_eq!(right_past(&iv, 1250, 5000, None), 5000);
+}
+
+/// two first exons on the same nodes are each other's alternative; a third makes an array, and none is passed over
+#[test]
+fn test_only_a_pair_of_alternative_first_exons_is_passed_over() {
+    let (b1, a1, z) = ((2000, 2100, 4, 47), (1500, 1600, 4, 47), (3000, 3100, 48, 90));
+    let cs = vec![row("g#1", "", &[b1, z]), row("g#1_1", "n", &[a1, z]), row("h#1", "", &[(5000, 5100, 1, 30)])];
+    assert_eq!(end_pairs(&cs, false), vec![Some((1500, 1600)), Some((2000, 2100)), None]);
+    let cs = vec![row("g#1", "", &[b1, z]), row("g#1_1", "n", &[a1, z]), row("g#1_2", "n", &[(1000, 1100, 4, 47), z])];
+    assert_eq!(end_pairs(&cs, false), vec![None, None, None]);
+    // rows that share their last exon have no alternative to it
+    assert_eq!(end_pairs(&cs, true), vec![None, None, None]);
+}
+
+/// another row's exon reads as N in the window, on either strand
+#[test]
+fn test_a_siblings_exon_is_masked_in_the_window() {
+    let mut w = b"ACGTACGTAC".to_vec();
+    mask_in(&mut w, &[(13, 15), (30, 40)], 10, 19, true);
+    assert_eq!(&w, b"ACGNNNGTAC");
+    let mut w = b"ACGTACGTAC".to_vec();
+    mask_in(&mut w, &[(5, 11)], 10, 19, false);
+    assert_eq!(&w, b"ACGTACGTNN");
+}
+
 /// a base row that lacks the start an alternative row holds further out is no end of the gene
 #[test]
 fn test_a_row_short_at_its_start_is_not_searched() {

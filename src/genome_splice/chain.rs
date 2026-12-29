@@ -297,6 +297,36 @@ pub fn sibling_mask(cs: &[Chain], i: usize, a: &ChainExon, b: &ChainExon, gs: i6
     span
 }
 
+/// e (an exon of chain i) has an alternative x: an exon of another chain of the same model, apart from chain i's
+/// exons, that holds the neighbours of e's unit in chain i (exons over them; both, or the one there is) and has x in
+/// their gap (on the unit's side of the only one). e's unit is e and the exons next to it that lie in x's nodes (a
+/// split alternative); x and the unit share at least half of the larger node span. A mutually exclusive exon, or an
+/// alternative first or last one.
+pub fn has_alternative(cs: &[Chain], i: usize, e: &ChainExon) -> bool {
+    let c = &cs[i];
+    let Some(j) = c.ex.iter().position(|y| y.start == e.start && y.end == e.end) else { return false };
+    let inside = |y: &ChainExon, x: &ChainExon| 2 * (y.k2.min(x.k2) - y.k1.max(x.k1) + 1) >= y.k2 - y.k1 + 1;
+    let over = |o: &Chain, f: &ChainExon| o.ex.iter().any(|y| y.start <= f.end && f.start <= y.end);
+    cs.iter().enumerate().any(|(k, o)| k != i && !o.passive && o.model == c.model && o.scaffold == c.scaffold && o.strand == c.strand
+        && o.ex.iter().any(|x| {
+            if c.ex.iter().any(|y| y.start <= x.end && x.start <= y.end) || !inside(e, x) { return false; }
+            let (mut u1, mut u2) = (j, j);
+            while u1 > 0 && inside(&c.ex[u1 - 1], x) { u1 -= 1; }
+            while u2 + 1 < c.ex.len() && inside(&c.ex[u2 + 1], x) { u2 += 1; }
+            let (k1, k2) = (c.ex[u1].k1.min(c.ex[u2].k1), c.ex[u1].k2.max(c.ex[u2].k2));
+            let ov = x.k2.min(k2) - x.k1.max(k1) + 1;
+            if 2 * ov < (x.k2 - x.k1).max(k2 - k1) + 1 { return false; }
+            let lo = c.ex[u1..=u2].iter().map(|y| y.start).min().unwrap();
+            let (p, n) = (u1.checked_sub(1).map(|t| c.ex[t]), c.ex.get(u2 + 1).copied());
+            let side = |f: &ChainExon| if lo < f.start { x.end < f.start } else { x.start > f.end };
+            let slot = match (p, n) {
+                (Some(p), Some(n)) => x.start > p.end.min(n.end) && x.end < p.start.max(n.start),
+                (Some(f), None) | (None, Some(f)) => side(&f),
+                _ => false };
+            slot && p.map_or(true, |f| over(o, &f)) && n.map_or(true, |f| over(o, &f))
+        }))
+}
+
 /// Block of other modules in gap gs..ge of chain i: exons there of sibling chains that share `share` and pass `test`.
 pub fn module_block(cs: &[Chain], i: usize, share: &ChainExon, gs: i64, ge: i64, test: impl Fn(&ChainExon) -> bool) -> Option<(i64, i64)> {
     let c = &cs[i];

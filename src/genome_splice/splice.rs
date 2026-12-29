@@ -42,7 +42,7 @@ pub const MIN_INTRON: usize = 30;
 /// and what a GC donor or a site that is not GT/GC or AG adds.
 pub fn intron_charge(prm: &Params, ss5: f64, ss3: f64, don: [u8; 2], acc: [u8; 2]) -> f64 {
     let gt_gc = don == *b"GT" || don == *b"GC";
-    (ss5 + ss3) * SITE_SCALE + INTRON_OPEN + if don == *b"GC" { prm.gc_donor } else { 0.0 }
+    (ss5 + ss3) * prm.site_w + prm.open + if don == *b"GC" { prm.gc_donor } else { 0.0 }
         + if gt_gc { 0.0 } else { NONCANON } + if acc == *b"AG" { 0.0 } else { NONCANON }
 }
 const SKIP_INTRON: usize = 60;
@@ -80,11 +80,20 @@ pub struct Params {
     pub acc: AccTable,
     /// genetic code the locus is translated with
     pub code: Code,
+    /// weight on the site scores and the intron open cost (SITE_SCALE and INTRON_OPEN by default)
+    pub site_w: f64,
+    pub open: f64,
+}
+
+impl Params {
+    /// Site scores as sites::lod gives them (ln x 1.5, exonerate's scale), with the intron open and frameshift
+    /// costs that go with them: what refine uses at junctions of alternative exons (run::Opts::alt_site_units).
+    pub fn exonerate_units(self) -> Params { Params { site_w: 1.0, open: -30.0, fs: self.fs - SITE_SHIFT, ..self } }
 }
 
 impl Default for Params {
     fn default() -> Self {
-        Params { stop: -1000.0, fs: -28.0 + SITE_SHIFT, skip_open: -20.0, gc_donor: GC_DONOR, w_in: 60, ext: 45, max_cells: 40_000_000, xsc: -4.0, slack: 15, null_run: true, min_gap_nt: 30, null_cut: 150, null_only: false, acc: acceptor_default(), code: STANDARD }
+        Params { stop: -1000.0, fs: -28.0 + SITE_SHIFT, skip_open: -20.0, gc_donor: GC_DONOR, w_in: 60, ext: 45, max_cells: 40_000_000, xsc: -4.0, slack: 15, null_run: true, min_gap_nt: 30, null_cut: 150, null_only: false, acc: acceptor_default(), code: STANDARD, site_w: SITE_SCALE, open: INTRON_OPEN }
     }
 }
 
@@ -201,8 +210,8 @@ fn tables(hmm: &Hmm, loc: &Locus, prm: &Params, walls: &[(i64, i64)]) -> Tables 
         let gc = if gt_gc && nxt == 1 { prm.gc_donor } else { 0.0 };
         let ag = prv == 0 && tb[k] == 2;
         if !core {
-            don[k] = ss5[k] * SITE_SCALE + INTRON_OPEN + gc + if gt_gc { 0.0 } else { NONCANON };
-            acc[k] = ss3[k] * SITE_SCALE + if ag { 0.0 } else { NONCANON };
+            don[k] = ss5[k] * prm.site_w + prm.open + gc + if gt_gc { 0.0 } else { NONCANON };
+            acc[k] = ss3[k] * prm.site_w + if ag { 0.0 } else { NONCANON };
         }
         if core { last_core = k as i64; }
         zstart[k] = if core { -1 } else { last_core + 1 };

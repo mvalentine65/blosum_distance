@@ -77,3 +77,40 @@ fn test_a_chain_read_for_its_sites_only_keeps_its_other_flag() {
     std::fs::remove_file(&p).unwrap();
     assert_eq!(cs.iter().map(|c| (c.learn, c.flank_only)).collect::<Vec<_>>(), [(false, false), (true, false), (true, true)]);
 }
+
+// has_alternative: the slot's variant in another row with the same neighbours, a split one, first exons, a paralog
+fn alt_rows(row0: Vec<ChainExon>, row1: Vec<ChainExon>) -> Vec<Chain> { vec![row("r#0", row0), row("r#1", row1)] }
+
+#[test]
+fn test_has_alternative_finds_a_mutually_exclusive_exon() {
+    let e = |t: (i64, i64, i64, i64)| ex(t.0, t.1, t.2, t.3);
+    let own = ex(11000, 11287, 613, 708);
+    let cs = alt_rows(vec![e(A), own, e(NEXT)], vec![e(A), e(VAR), e(NEXT)]);
+    assert!(has_alternative(&cs, 0, &own));
+    // the shared exons have none
+    assert!(!has_alternative(&cs, 0, &e(A)) && !has_alternative(&cs, 0, &e(NEXT)));
+}
+
+#[test]
+fn test_has_alternative_counts_a_split_variant_as_one() {
+    let e = |t: (i64, i64, i64, i64)| ex(t.0, t.1, t.2, t.3);
+    let (h1, h2) = (ex(20000, 20131, 613, 661), ex(21000, 21119, 662, 708));
+    let cs = alt_rows(vec![e(A), h1, h2, e(NEXT)], vec![e(A), e(VAR), e(NEXT)]);
+    assert!(has_alternative(&cs, 0, &h1) && has_alternative(&cs, 0, &h2));
+}
+
+#[test]
+fn test_has_alternative_finds_an_alternative_first_exon() {
+    let (f0, f1) = (ex(500, 680, 1, 60), ex(800, 980, 1, 60));
+    let core = ex(1500, 1800, 61, 160);
+    let cs = alt_rows(vec![f0, core], vec![f1, core]);
+    assert!(has_alternative(&cs, 0, &f0) && !has_alternative(&cs, 0, &core));
+}
+
+#[test]
+fn test_has_alternative_ignores_a_tandem_paralog() {
+    let e = |t: (i64, i64, i64, i64)| ex(t.0, t.1, t.2, t.3);
+    // the same nodes in another copy of the gene, with its own neighbours
+    let cs = alt_rows(vec![e(A), e(VAR), e(NEXT)], vec![ex(40000, 40159, 559, 612), ex(50000, 50287, 613, 708), ex(62000, 62122, 709, 749)]);
+    assert!(!has_alternative(&cs, 0, &e(VAR)));
+}

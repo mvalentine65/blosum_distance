@@ -96,6 +96,9 @@ pub struct Opts {
     pub alt_size: f64,
     pub alt_nodes_large: f64,
     pub alt_refined: bool,
+    /// refine scores the sites of junctions at an alternative exon (chain::has_alternative) as sites::lod gives
+    /// them, with the intron and frameshift costs of that scale (splice::Params::exonerate_units)
+    pub alt_site_units: bool,
     /// alternatives: a hit needs this share of the replaced exon's bits (0: off)
     pub alt_score_ratio: f64,
     /// alternatives: the score ratio is only applied when the replaced exon scores at least this many bits
@@ -179,7 +182,7 @@ impl Default for Opts {
             orf: OrfOpts { margin: 5, min_aa: 10, thr: 1.0, near: 100, revthr: 3.0, minm: 12, all: false, decoy: false, overlap: 0, anchored: false, rank: false, runs: true },
             chain: ChainOpts { min_gap: 10, max_gap: 1000, max_end: 250, flank: 15000, share: true, siblings: true, own: true },
             prm: Params::default(),
-            fill_margin: -6.3, min_seg: 30, short_frame_seg: 24, keep: 30, min_strict: 2, splice: true, min_rev: 0.0, orf_fs_bits: 7.0, ends: true, score_full: false, stop_sites: true, stop_margin: f64::INFINITY, join: true, flank_rounds: 3, module: true, alt_size: 0.75, alt_nodes_large: 0.75, alt_refined: true, alt_score_ratio: 0.15, alt_min_exon_bits: 10.0, sibfill: true, refine_stop: -4.0, refine_fs: f64::NAN, split_fs: true, lead: true, cache: true, refine_band: 1000, refine_band_tol: 60, end_gap: true, tail_search: true, tail_cover: 0.8, tail_own_only: true, refine_band_inner: true, refine_ends: 6, refine_ends_min: 5000, refine_ends_miss: 30, refine_seed: 5000, refine_seed_bits: 3.0, refine_seed_pad: 300, fill_seed: 20000, fill_seed_bits: 3.0, frame_rescue: true, rescue_min_nt: 30, rescue_hmm: true, rescue_hmm_margin: 4.0, rescue_path_min_nt: 12, rescue_fill: true,
+            fill_margin: -6.3, min_seg: 30, short_frame_seg: 24, keep: 30, min_strict: 2, splice: true, min_rev: 0.0, orf_fs_bits: 7.0, ends: true, score_full: false, stop_sites: true, stop_margin: f64::INFINITY, join: true, flank_rounds: 3, module: true, alt_size: 0.75, alt_nodes_large: 0.75, alt_refined: true, alt_site_units: true, alt_score_ratio: 0.15, alt_min_exon_bits: 10.0, sibfill: true, refine_stop: -4.0, refine_fs: f64::NAN, split_fs: true, lead: true, cache: true, refine_band: 1000, refine_band_tol: 60, end_gap: true, tail_search: true, tail_cover: 0.8, tail_own_only: true, refine_band_inner: true, refine_ends: 6, refine_ends_min: 5000, refine_ends_miss: 30, refine_seed: 5000, refine_seed_bits: 3.0, refine_seed_pad: 300, fill_seed: 20000, fill_seed_bits: 3.0, frame_rescue: true, rescue_min_nt: 30, rescue_hmm: true, rescue_hmm_margin: 4.0, rescue_path_min_nt: 12, rescue_fill: true,
             threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
         }
     }
@@ -213,6 +216,7 @@ impl Opts {
             "alt_size" => self.alt_size = v,
             "alt_nodes_large" => self.alt_nodes_large = v,
             "alt_refined" => self.alt_refined = v != 0.0,
+            "alt_site_units" => self.alt_site_units = v != 0.0,
             "alt_score_ratio" => self.alt_score_ratio = v,
             "alt_min_exon_bits" => self.alt_min_exon_bits = v,
             "sibfill" => self.sibfill = v != 0.0,
@@ -1225,6 +1229,11 @@ fn refine_all(models: &[Hmm], mid: &HashMap<String, usize>, o: &Opts, cs: &[Chai
         // other isoforms' alternatives to a or b in the gap are aligned as intron only
         let (gs, ge) = (a.end.min(b.end) + 1, a.start.max(b.start) - 1);
         let sib = if o.chain.siblings { sibling_mask(cs, *ci, a, b, gs, ge, true) } else { None };
+        // alternative exons (mutually exclusive ones, alternative first or last ones) keep the site units of before the
+        // half-bit scale: at fly Dscam1 exon 6 and Ostrinia Dscam1 exon 9 the full scale moved a site onto a stronger one
+        // that is not used, or dropped the exon, while it moves few introns elsewhere (alt_site_units)
+        let alt_units = o.alt_site_units && (super::chain::has_alternative(cs, *ci, a) || super::chain::has_alternative(cs, *ci, b));
+        let (prm, bar) = if alt_units { (prm.exonerate_units(), bar.exonerate_units()) } else { (prm, bar) };
         let local = |x: Option<(i64, i64)>| x.map(|(x, y)| (x - lo + 1, y - lo + 1));
         // the whole junction for one intron-only block (the sibling mask, the band or both)
         let solve = |al: &mut Aligner, cut: &[(i64, i64)]| -> JxOut {

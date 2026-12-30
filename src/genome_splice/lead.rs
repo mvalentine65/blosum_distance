@@ -322,18 +322,21 @@ pub fn add_lead_exons(cs: &mut [Chain], rf: &Refine, genome: &HashMap<String, Ve
         }).collect()
     };
     // before a row takes that exon 1, its own search up to the alternative decides: where each alternative has an exon 1
-    // of its own, two near-alike ones, the search past it is left undecided
+    // of its own, two near-alike ones, the search past it is left undecided. A row with nothing found past the alternative
+    // and nothing to take keeps the start its own search finds inside its first exon, but no further exon
     let mut asked = vec![false; cs.len()];
     for (i, x) in shared.iter().enumerate() { if x.is_some() { asked[rs[i]] = true; } }
     let near: Vec<(Option<(Option<Lead>, i64, f64, f64, f64)>, Option<Lead>)> = {
-        let cs = &*cs;
+        let (cs, found, old) = (&*cs, &found, &old);
         par_map(cs.len(), threads, |_| 1, |i, _| {
-            let (true, Some((five, f, _))) = (asked[i], opens[i]) else { return (None, None) };
+            let alone = rs[i] == i && p1[i].is_some() && found[i].is_none() && old[i].is_none();
+            let (true, Some((five, f, _))) = (asked[i] || alone, opens[i]) else { return (None, None) };
             let c = &cs[i];
             let (sq, ivs, plus) = (&genome[&c.scaffold], &iv[&c.scaffold], c.strand == b'+');
             let (a, b) = rf.span(c, i, 0);
             let bound = if plus { left_bound(ivs, a) } else { right_bound(ivs, b, sq.len() as i64 + 1) };
             let x = heads.get(c.model.as_str()).and_then(|h| ref_lead_of(code, c, rf, i, sq, five, bound, &[], h, acc));
+            if !asked[i] { return (x.filter(|x| x.0.is_none()), None); }
             if x.is_some() || c.ex.len() < 2 { return (x, None); }
             (None, find_lead(code, sq, plus, five, f, bound, acc).filter(|ld| lead_fits((ld.end - ld.start + 1) / 3, c.ex[0].k1 - c.klo)))
         })

@@ -4,7 +4,7 @@
 //! donor within LEAD_WINDOW, completes the codon split across its intron, and
 //! is about as long as the model nodes the row lacks (gate::lead_fits).
 
-use super::chain::{Chain, ChainExon, SRC_LEAD, SRC_TRAIL};
+use super::chain::{left_bound, right_bound, Chain, ChainExon, SRC_LEAD, SRC_TRAIL};
 use super::gate::{keep_lead, lead_fits, lead_opens, LEAD_MAX_NT, LEAD_MIN_INTRON, LEAD_WINDOW};
 use super::orf::tandem_array;
 use super::{ref_lead, ref_trail};
@@ -103,12 +103,13 @@ pub(crate) fn mask_in(win: &mut [u8], mask: &[(i64, i64)], lo: i64, hi: i64, plu
     }
 }
 
-/// For each row, the one alternative to its first exon (last exon, `last`) that its search passes over: when the rows of
-/// its gene open (end) on exactly two different exons that hold overlapping model nodes, the other of the two. With three
-/// or more, an array of alternatives, there is none, and every exon stays a wall.
-pub(crate) fn end_pairs(cs: &[Chain], last: bool) -> Vec<Option<(i64, i64)>> {
+/// For each row, the one alternative to its first exon that its search passes over: when the rows of
+/// its gene open on exactly two different exons that hold overlapping model nodes, the other of the two. With three
+/// or more, an array of alternatives, there is none, and every exon stays a wall. An alternative that overlaps the row's
+/// own exon is the same exon with another splice site: it is no wall, and masking it would mask the row's own exon.
+pub(crate) fn first_pairs(cs: &[Chain]) -> Vec<Option<(i64, i64)>> {
     let clu: Vec<&str> = cs.iter().map(|c| cluster_of(&c.gene)).collect();
-    let end = |i: usize| -> Option<&ChainExon> { let c = &cs[i]; if c.passive { None } else if last { c.ex.last() } else { c.ex.first() } };
+    let end = |i: usize| -> Option<&ChainExon> { let c = &cs[i]; if c.passive { None } else { c.ex.first() } };
     let mut by: HashMap<(&str, &str, u8), Vec<usize>> = HashMap::new();
     for (i, c) in cs.iter().enumerate() {
         if end(i).is_some() { by.entry((clu[i], c.scaffold.as_str(), c.strand)).or_default().push(i); }
@@ -121,7 +122,7 @@ pub(crate) fn end_pairs(cs: &[Chain], last: bool) -> Vec<Option<(i64, i64)>> {
             if f.k1 <= e.k2 && e.k1 <= f.k2 && !alts.contains(&(f.start, f.end)) { alts.push((f.start, f.end)); }
         }
         if alts.len() != 2 { return None; }
-        alts.into_iter().find(|&x| x != (e.start, e.end))
+        alts.into_iter().find(|&x| x != (e.start, e.end)).filter(|x| x.1 < e.start || x.0 > e.end)
     }).collect()
 }
 
@@ -190,15 +191,14 @@ fn row_tail(code: Code, c: &Chain, rf: &Refine, i: usize, sq: &[u8], to: i64, mo
 /// The further exon the row's references end with and the last exon's 3' base it joins at, or no exon and the last base
 /// of the stop the last exon reads on to; the margin, bits and identity.
 #[allow(clippy::too_many_arguments)]
-fn ref_trail_of(code: Code, c: &Chain, rf: &Refine, i: usize, sq: &[u8], bound: i64, mask: &[(i64, i64)], refs: &[&[u8]], acc: &AccTable) -> Option<(Option<(Lead, i64)>, i64, f64, f64, f64)> {
+fn ref_trail_of(code: Code, c: &Chain, rf: &Refine, i: usize, sq: &[u8], bound: i64, refs: &[&[u8]], acc: &AccTable) -> Option<(Option<(Lead, i64)>, i64, f64, f64, f64)> {
     let plus = c.strand == b'+';
     let l = sq.len() as i64;
     let (a, b) = rf.span(c, i, c.ex.len() - 1);
     let (lo, hi) = if plus { (a, (b + ref_lead::REACH).min(bound - 1).min(l)) } else { ((a - ref_lead::REACH).max(bound + 1).max(1), b) };
     if lo < 1 || hi > l || b - a < 11 || hi - lo < b - a { return None; }
     let s = &sq[(lo - 1) as usize..hi as usize];
-    let mut win: Vec<u8> = if plus { s.iter().map(|x| x.to_ascii_uppercase()).collect() } else { s.iter().rev().map(|x| comp(x.to_ascii_uppercase())).collect() };
-    mask_in(&mut win, mask, lo, hi, plus);
+    let win: Vec<u8> = if plus { s.iter().map(|x| x.to_ascii_uppercase()).collect() } else { s.iter().rev().map(|x| comp(x.to_ascii_uppercase())).collect() };
     let gen = |k: usize| if plus { lo + k as i64 } else { hi - k as i64 };
     let prot = row_tail(code, c, rf, i, sq, if plus { b } else { a }, 150);
     let x = ref_trail::find(code, &win, (b - a + 1) as usize, &prot, refs, acc)?;
@@ -221,9 +221,9 @@ pub fn add_lead_exons(cs: &mut [Chain], rf: &Refine, genome: &HashMap<String, Ve
         for e in &c.ex { v.push((e.start, e.end)); }
     }
     for v in iv.values_mut() { v.sort_by_key(|x| x.0); }
-    // a row's one alternative first (last) exon: its search passes over it and the references see it as N; nothing found
-    // may overlap an exon of any row
-    let (p1, pn) = (end_pairs(cs, false), end_pairs(cs, true));
+    // a row's one alternative first exon: its search passes over it and the references see it as N; nothing found may
+    // overlap an exon of any row
+    let p1 = first_pairs(cs);
     let clear = |sc: &str, a: i64, b: i64| iv.get(sc).is_none_or(|v| !v.iter().any(|x| x.0 <= b && a <= x.1));
     // the first exon's 5' base, the frame it holds and the nearest exon of any row upstream, for a row that may gain an exon 1
     let open = |i: usize, c: &Chain| -> Option<(i64, i64, i64)> {
@@ -248,7 +248,7 @@ pub fn add_lead_exons(cs: &mut [Chain], rf: &Refine, genome: &HashMap<String, Ve
         let x: Vec<u8> = if plus { sq[(b - 3) as usize..b as usize].to_ascii_uppercase() } else { sq[(a - 1) as usize..(a + 2) as usize].iter().rev().map(|x| comp(x.to_ascii_uppercase())).collect() };
         if translate(code, &x) == b'*' { return None; }
         let ivs = &iv[&c.scaffold];
-        Some(if plus { right_past(ivs, b, sq.len() as i64 + 1, pn[i]) } else { left_past(ivs, a, pn[i]) })
+        Some(if plus { right_bound(ivs, b, sq.len() as i64 + 1) } else { left_bound(ivs, a) })
     };
     // the genome's own copies that start on ATG serve as references as well: a copy's nearest relatives are often its
     // neighbours. Not for the end, where neighbours often share a stop read by mistake from the same intron.
@@ -278,7 +278,7 @@ pub fn add_lead_exons(cs: &mut [Chain], rf: &Refine, genome: &HashMap<String, Ve
     // each first and last exon is searched once, on the row end_reps picks for it, and what is found goes to every row
     // that opens or ends on it
     let (rs, re) = end_reps(cs);
-    let found: Vec<Option<(Option<Lead>, i64, f64, f64, f64)>> = {
+    let mut found: Vec<Option<(Option<Lead>, i64, f64, f64, f64)>> = {
         let cs = &*cs;
         par_map(cs.len(), threads, |_| 1, |i, _| {
             if rs[i] != i { return None; }
@@ -291,12 +291,11 @@ pub fn add_lead_exons(cs: &mut [Chain], rf: &Refine, genome: &HashMap<String, Ve
         let cs = &*cs;
         par_map(cs.len(), threads, |_| 1, |i, _| {
             if re[i] != i { return None; }
-            ref_trail_of(code, &cs[i], rf, i, genome.get(&cs[i].scaffold)?, open_end(i, &cs[i])?, pn[i].as_slice(), tails.get(cs[i].model.as_str())?, acc)
-                .filter(|x| x.0.is_none_or(|(e, _)| clear(&cs[i].scaffold, e.start, e.end)))
+            ref_trail_of(code, &cs[i], rf, i, genome.get(&cs[i].scaffold)?, open_end(i, &cs[i])?, tails.get(cs[i].model.as_str())?, acc)
         })
     };
     // the splice-signal search, where the references chose nothing
-    let old: Vec<Option<Lead>> = (0..cs.len()).map(|i| {
+    let mut old: Vec<Option<Lead>> = (0..cs.len()).map(|i| {
         let c = &cs[i];
         if rs[i] != i || found[i].is_some() || c.ex.len() < 2 { return None; }
         let (five, f, bound) = open(i, c)?;
@@ -322,6 +321,26 @@ pub fn add_lead_exons(cs: &mut [Chain], rf: &Refine, genome: &HashMap<String, Ve
                 .find(|ld| { let d = if plus { five - ld.end } else { ld.start - five }; d > LEAD_MIN_INTRON && d <= ref_lead::REACH })
         }).collect()
     };
+    // before a row takes that exon 1, its own search up to the alternative decides: where each alternative has an exon 1
+    // of its own, two near-alike ones, the search past it is left undecided
+    let mut asked = vec![false; cs.len()];
+    for (i, x) in shared.iter().enumerate() { if x.is_some() { asked[rs[i]] = true; } }
+    let near: Vec<(Option<(Option<Lead>, i64, f64, f64, f64)>, Option<Lead>)> = {
+        let cs = &*cs;
+        par_map(cs.len(), threads, |_| 1, |i, _| {
+            let (true, Some((five, f, _))) = (asked[i], opens[i]) else { return (None, None) };
+            let c = &cs[i];
+            let (sq, ivs, plus) = (&genome[&c.scaffold], &iv[&c.scaffold], c.strand == b'+');
+            let (a, b) = rf.span(c, i, 0);
+            let bound = if plus { left_bound(ivs, a) } else { right_bound(ivs, b, sq.len() as i64 + 1) };
+            let x = heads.get(c.model.as_str()).and_then(|h| ref_lead_of(code, c, rf, i, sq, five, bound, &[], h, acc));
+            if x.is_some() || c.ex.len() < 2 { return (x, None); }
+            (None, find_lead(code, sq, plus, five, f, bound, acc).filter(|ld| lead_fits((ld.end - ld.start + 1) / 3, c.ex[0].k1 - c.klo)))
+        })
+    };
+    for (i, (x, y)) in near.into_iter().enumerate() {
+        if x.is_some() { found[i] = x; } else if y.is_some() { old[i] = y; }
+    }
     let ms: Vec<i64> = cs.iter().map(|c| nodes.get(&c.model).copied().unwrap_or(0) as i64).collect();
     let (mut log, mut starts, mut stops) = (String::new(), HashMap::new(), HashMap::new());
     for (i, c) in cs.iter_mut().enumerate() {

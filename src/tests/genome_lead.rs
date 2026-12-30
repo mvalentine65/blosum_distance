@@ -147,11 +147,20 @@ fn test_the_search_passes_over_one_alternative_only() {
 fn test_only_a_pair_of_alternative_first_exons_is_passed_over() {
     let (b1, a1, z) = ((2000, 2100, 4, 47), (1500, 1600, 4, 47), (3000, 3100, 48, 90));
     let cs = vec![row("g#1", "", &[b1, z]), row("g#1_1", "n", &[a1, z]), row("h#1", "", &[(5000, 5100, 1, 30)])];
-    assert_eq!(end_pairs(&cs, false), vec![Some((1500, 1600)), Some((2000, 2100)), None]);
+    assert_eq!(first_pairs(&cs), vec![Some((1500, 1600)), Some((2000, 2100)), None]);
     let cs = vec![row("g#1", "", &[b1, z]), row("g#1_1", "n", &[a1, z]), row("g#1_2", "n", &[(1000, 1100, 4, 47), z])];
-    assert_eq!(end_pairs(&cs, false), vec![None, None, None]);
-    // rows that share their last exon have no alternative to it
-    assert_eq!(end_pairs(&cs, true), vec![None, None, None]);
+    assert_eq!(first_pairs(&cs), vec![None, None, None]);
+}
+
+/// two first exons that overlap are one exon with two splice sites: neither is passed over or masked
+#[test]
+fn test_overlapping_first_exons_are_no_pair() {
+    let z = (3000, 3100, 48, 90);
+    let cs = vec![row("g#1", "", &[(2000, 2100, 4, 47), z]), row("g#1_1", "n", &[(1800, 2100, 4, 47), z])];
+    assert_eq!(first_pairs(&cs), vec![None, None]);
+    // one base apart they are a pair
+    let cs = vec![row("g#1", "", &[(2000, 2100, 4, 47), z]), row("g#1_1", "n", &[(1800, 1999, 4, 47), z])];
+    assert_eq!(first_pairs(&cs), vec![Some((1800, 1999)), Some((2000, 2100))]);
 }
 
 /// another row's exon reads as N in the window, on either strand
